@@ -1,5 +1,5 @@
 {
-    "version": "1.0.6",
-    "changelog": "- مشاهدة اولاين\n- الاصدار السادس",
+    "version": "1.1.0",
+    "changelog": "- التحويل إلى بايثون نقي بدون ملفات .so ليعمل على جميع الأجهزة\n- تحديث النطاقات والمشغلات وإصلاح المزودين",
     "script_url": "https://raw.githubusercontent.com/popking159/MyStreamer/main/myinstaller.sh"
 }
