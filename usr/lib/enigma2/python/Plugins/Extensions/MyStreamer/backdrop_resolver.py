@@ -13,6 +13,7 @@ import re
 import io
 import hashlib
 import json
+import logging
 import urllib.request
 import urllib.parse
 
@@ -22,9 +23,14 @@ except Exception:
     def write_log(msg):
         print(f"[MyStreamer] {msg}")
 
+logging.getLogger("PIL").setLevel(logging.WARNING)
 try:
     from PIL import Image
     HAS_PIL = True
+    try:
+        Image.init()
+    except Exception:
+        pass
 except ImportError:
     HAS_PIL = False
 

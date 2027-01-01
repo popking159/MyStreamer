@@ -3,6 +3,7 @@ import os
 import re
 import ssl
 import json
+import logging
 import hashlib
 import threading
 import urllib.parse
@@ -43,6 +44,30 @@ from Tools.LoadPixmap import LoadPixmap
 from . import scraper
 from . import backdrop_resolver
 from .config import write_log, config, get_current_user_agent, read_subdl_api_key, save_subdl_api_key
+
+logging.getLogger("PIL").setLevel(logging.WARNING)
+
+
+def _get_available_players():
+    """Return available Enigma2 player service IDs without triggering ServiceApp null-options crash."""
+    available = {4097}
+    try:
+        from Plugins.SystemPlugins.ServiceApp import serviceapp_client
+        if serviceapp_client.isExtEplayer3Available():
+            available.add(5002)
+        if serviceapp_client.isGstPlayerAvailable():
+            available.add(5001)
+        return available
+    except Exception:
+        pass
+    has_serviceapp = os.path.isfile(
+        "/usr/lib/enigma2/python/Plugins/SystemPlugins/ServiceApp/serviceapp.so")
+    if has_serviceapp:
+        if os.path.isfile("/usr/bin/exteplayer3"):
+            available.add(5002)
+        if os.path.isfile("/usr/bin/gstplayer_gst-1.0"):
+            available.add(5001)
+    return available
 from .res_utils import get_adapted_skin, scale_coord, is_wqhd
 from .version import PLUGIN_NAME, PLUGIN_VERSION, PLUGIN_AUTHOR, PLUGIN_DESCRIPTION
 from .favorites import is_favorite, toggle_favorite, get_favorites
@@ -4757,12 +4782,17 @@ class SimplePlayerScreen(Screen):
         clean_url = stream_url.split(
             "#")[0] if "#" in stream_url else stream_url
         is_hls = ".m3u8" in clean_url.lower()
+        available_players = _get_available_players()
         preferred_player = int(config.plugins.mystreamer.player.value)
-        other_players = [p for e, p in (
-            ("/usr/bin/exteplayer3", 5002), ("/usr/bin/gstplayer", 5001)) if os.path.exists(e)]
+        if preferred_player not in available_players:
+            fallback_p = 5002 if 5002 in available_players else 4097
+            write_log(
+                f"SimplePlayerScreen preferred player {preferred_player} unavailable; falling back to {fallback_p}")
+            preferred_player = fallback_p
+        other_players = [p for p in (5002, 5001) if p in available_players]
 
         # For HLS (.m3u8), exteplayer3 (5002) is vastly superior and handles AES-128/HLS segments flawlessly
-        if is_hls and (5002 in other_players or preferred_player == 5002):
+        if is_hls and 5002 in available_players:
             all_players = [
                 5002] + [p for p in ([preferred_player] + other_players) if p != 5002]
         else:
@@ -4783,11 +4813,15 @@ class SimplePlayerScreen(Screen):
         candidates = []
         if cached:
             c_player = cached.get("player")
-            c_clean = cached.get("use_clean", False)
-            c_url = clean_url if c_clean else stream_url
-            candidates.append((c_player, c_url))
-            write_log(
-                f"SimplePlayerScreen prioritizing cached working candidate for host '{domain}' (root '{root_domain}'): player={c_player}, mode={'clean' if c_clean else 'headers'}")
+            if c_player in available_players:
+                c_clean = cached.get("use_clean", False)
+                c_url = clean_url if c_clean else stream_url
+                candidates.append((c_player, c_url))
+                write_log(
+                    f"SimplePlayerScreen prioritizing cached working candidate for host '{domain}' (root '{root_domain}'): player={c_player}, mode={'clean' if c_clean else 'headers'}")
+            else:
+                write_log(
+                    f"SimplePlayerScreen ignoring unavailable cached player {c_player} for host '{domain}'")
 
         # Try optimal URL across all players first, then clean URL as fallback
         for p in all_players:
@@ -4796,13 +4830,15 @@ class SimplePlayerScreen(Screen):
             for p in all_players:
                 candidates.append((p, clean_url))
 
-        # Deduplicate while preserving priority order
+        # Deduplicate while preserving priority order and enforce available_players
         seen = set()
         self.play_candidates = []
         for c in candidates:
-            if c not in seen:
+            if c[0] in available_players and c not in seen:
                 seen.add(c)
                 self.play_candidates.append(c)
+        if not self.play_candidates:
+            self.play_candidates.append((4097, stream_url))
 
         self.candidate_index = 0
         self.playback_started = False
