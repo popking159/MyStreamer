@@ -1,0 +1,3 @@
+# __init__.py
+
+from .version import PLUGIN_NAME, PLUGIN_VERSION, PLUGIN_AUTHOR, PLUGIN_DESCRIPTION

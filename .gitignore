@@ -1,0 +1,22 @@
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Compiled native artifacts (pure-Python universal package)
+*.so
+*.c
+
+# Built packages & release outputs
+*.ipk
+dist/
+build/
+
+# Local user secrets / API keys
+mystreamer_subdl_api.txt
+
+# OS / editor artifacts
+.DS_Store
+Thumbs.db
+*.swp
+*.bak

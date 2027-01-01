@@ -1,0 +1,226 @@
+name: Build & Release MyStreamer
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version override (leave empty to read version.py)'
+        required: false
+        type: string
+      create_release:
+        description: 'Create / update GitHub Release'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  python-compat:
+    name: Verify Python ${{ matrix.python-version }} compatibility
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: [ '3.13', '3.14', '3.15' ]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          allow-prereleases: true
+
+      - name: Check Python syntax & warnings
+        run: |
+          python --version
+          python -W error::SyntaxWarning -m compileall -q usr/
+
+      - name: Verify version metadata
+        run: |
+          python - <<'PYEOF'
+          ns = {}
+          with open("usr/lib/enigma2/python/Plugins/Extensions/MyStreamer/version.py", encoding="utf-8") as f:
+              exec(f.read(), ns)
+          ver = ns.get("PLUGIN_VERSION", "").strip()
+          assert ver, "PLUGIN_VERSION not found"
+          print("Detected PLUGIN_VERSION:", ver)
+          PYEOF
+
+      - name: Validate shell scripts
+        run: |
+          bash -n build_ipk.sh
+          sh -n myinstaller.sh
+
+  build-and-release:
+    name: Build Universal IPK & Publish Release
+    needs: python-compat
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Ensure binutils (ar) is installed
+        run: |
+          if ! command -v ar >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y binutils
+          fi
+
+      - name: Determine version
+        id: ver
+        shell: bash
+        run: |
+          INPUT_VER="${{ github.event.inputs.version }}"
+          if [ -n "$INPUT_VER" ]; then
+            V="${INPUT_VER#v}"
+            V="${V#V}"
+          elif [ "${{ github.ref_type }}" = "tag" ]; then
+            V="${{ github.ref_name }}"
+            V="${V#v}"
+            V="${V#V}"
+          else
+            V="$(python3 - <<'PYEOF'
+          ns = {}
+          with open("usr/lib/enigma2/python/Plugins/Extensions/MyStreamer/version.py", encoding="utf-8") as f:
+              exec(f.read(), ns)
+          print(ns.get("PLUGIN_VERSION", "").strip())
+          PYEOF
+          )"
+          fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "Release version: $V"
+
+      - name: Build universal pure-Python IPK
+        run: |
+          chmod +x build_ipk.sh myinstaller.sh
+          bash ./build_ipk.sh "${{ steps.ver.outputs.version }}"
+
+      - name: Verify IPK archive structure
+        run: |
+          IPK="dist/enigma2-plugin-extensions-mystreamer_${{ steps.ver.outputs.version }}_all.ipk"
+          echo "=== ar contents ==="
+          ar t "$IPK"
+          mkdir -p /tmp/ipk_verify
+          cd /tmp/ipk_verify
+          ar x "$OLDPWD/$IPK"
+          echo "=== control.tar.gz contents ==="
+          tar -tzf control.tar.gz
+          for f in control preinst postinst postrm; do
+            tar -xzOf control.tar.gz "./$f" >/dev/null
+          done
+          echo "=== control file ==="
+          tar -xzOf control.tar.gz ./control
+          echo "=== version.py check ==="
+          tar -tzf data.tar.gz | grep "MyStreamer/version.py$"
+          cd "$OLDPWD"
+          rm -rf /tmp/ipk_verify
+
+      - name: Generate full release description
+        env:
+          REL_VER: ${{ steps.ver.outputs.version }}
+          REPO_NAME: ${{ github.repository }}
+        run: |
+          python3 - <<'PYEOF'
+          import json, os
+
+          ver = os.environ["REL_VER"]
+          repo = os.environ["REPO_NAME"]
+
+          changelog = "- Universal pure-Python release with Python 3.15 support."
+          try:
+              with open("update.json", encoding="utf-8") as f:
+                  data = json.load(f)
+              if data.get("changelog", "").strip():
+                  changelog = data["changelog"].strip()
+          except Exception:
+              pass
+
+          with open("dist/SHA256SUMS.txt", encoding="utf-8") as f:
+              checksums = f.read().strip()
+
+          notes = """\
+          ## MyStreamer v__VER__
+
+          Universal pure-Python Enigma2 streaming plugin by **MNASR** — no `.so` binaries or architecture-specific toolchains required.
+
+          ### Highlights
+          - **Universal `all` architecture** — one package works on ARM (`cortexa15hf-neon-vfpv4`, `armv7ahf-neon`), ARM64 (`aarch64`), and MIPS (`mips32el`) receivers.
+          - **Python 3.12 / 3.13 / 3.14 / 3.15+ Support** — syntax and bytecode verified against Python **3.13**, **3.14**, and **3.15** in GitHub Actions.
+          - **No compiled `.so` files** — clean upgrades automatically remove stale `.so`, `.pyc`, `.pyo`, and `__pycache__` files.
+          - **Updated Providers & URL Parser** — active working domains across providers, AnimeZid sealed playback token support, FastVid/Byse/VidHLS/HotCima/My3Cloud/LuluStream fixes.
+          - **Refreshed Category Artwork** — new premium category logos/icons including Anime & Cartoon.
+          - **Latest-Release Installer** — `myinstaller.sh` downloads automatically from the latest GitHub Release.
+
+          ### Changelog
+          __CHANGELOG__
+
+          ### Quick Installation (Recommended)
+          Run this single command via Telnet/SSH on your Enigma2 receiver:
+          ```sh
+          wget -qO - https://raw.githubusercontent.com/__REPO__/main/myinstaller.sh | /bin/sh
+          ```
+
+          ### Direct Download (Latest Release)
+          - **Stable Latest Link:** https://github.com/__REPO__/releases/latest/download/enigma2-plugin-extensions-mystreamer_all.ipk
+          - **Versioned Package:** `enigma2-plugin-extensions-mystreamer___VER___all.ipk`
+
+          ### Manual Installation
+          ```sh
+          opkg install --force-reinstall --force-overwrite enigma2-plugin-extensions-mystreamer___VER___all.ipk
+          ```
+          *(On DreamOS / apt images: `dpkg -i enigma2-plugin-extensions-mystreamer___VER___all.ipk && apt-get install -f -y`)*
+
+          Restart Enigma2 (GUI) after installation.
+
+          ### SHA-256 Checksums
+          ```text
+          __CHECKSUMS__
+          ```
+          """
+          import textwrap
+          rendered = (
+              textwrap.dedent(notes)
+              .replace("__VER__", ver)
+              .replace("__REPO__", repo)
+              .replace("__CHANGELOG__", changelog)
+              .replace("__CHECKSUMS__", checksums)
+          )
+          with open("dist/release_notes.md", "w", encoding="utf-8") as f:
+              f.write(rendered)
+          PYEOF
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: MyStreamer-v${{ steps.ver.outputs.version }}-all
+          path: |
+            dist/enigma2-plugin-extensions-mystreamer_${{ steps.ver.outputs.version }}_all.ipk
+            dist/enigma2-plugin-extensions-mystreamer_all.ipk
+            dist/SHA256SUMS.txt
+            dist/release_notes.md
+
+      - name: Publish GitHub Release
+        if: >-
+          startsWith(github.ref, 'refs/tags/v') ||
+          (github.event_name == 'workflow_dispatch' && inputs.create_release == true)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.ver.outputs.version }}
+          name: MyStreamer v${{ steps.ver.outputs.version }}
+          body_path: dist/release_notes.md
+          generate_release_notes: true
+          make_latest: 'true'
+          files: |
+            dist/enigma2-plugin-extensions-mystreamer_${{ steps.ver.outputs.version }}_all.ipk
+            dist/enigma2-plugin-extensions-mystreamer_all.ipk
+            dist/SHA256SUMS.txt

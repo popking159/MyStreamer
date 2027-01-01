@@ -1,5 +1,6 @@
 {
     "version": "1.1.0",
-    "changelog": "- التحويل إلى بايثون نقي بدون ملفات .so ليعمل على جميع الأجهزة\n- تحديث النطاقات والمشغلات وإصلاح المزودين",
-    "script_url": "https://raw.githubusercontent.com/popking159/MyStreamer/main/myinstaller.sh"
+    "changelog": "- التحويل إلى بايثون نقي بدون ملفات .so ليعمل على جميع الأجهزة\n- دعم كامل لبايثون 3.12 و 3.13 و 3.14 و 3.15+\n- تحديث النطاقات والمشغلات وإصلاح المزودين\n- تحديث أيقونات الأقسام وإضافة أيقونة الأنمي والكرتون\n- تحميل التحديث تلقائيًا من أحدث إصدار على GitHub Releases",
+    "script_url": "https://raw.githubusercontent.com/popking159/MyStreamer/main/myinstaller.sh",
+    "download_url": "https://github.com/popking159/MyStreamer/releases/latest/download/enigma2-plugin-extensions-mystreamer_all.ipk"
 }
