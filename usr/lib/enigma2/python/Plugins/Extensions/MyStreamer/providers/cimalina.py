@@ -9,7 +9,7 @@ import requests
 from ..config import get_current_user_agent, write_log
 from .urlparser import LiteUrlParser
 
-BASE_URL = "https://x.ciimaaliinaa.shop"
+BASE_URL = "https://u.cimaaliinaa.shop/"
 
 session = requests.Session()
 adapter = requests.adapters.HTTPAdapter(

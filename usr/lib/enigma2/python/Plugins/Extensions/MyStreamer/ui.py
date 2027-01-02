@@ -3,6 +3,7 @@ import os
 import re
 import ssl
 import json
+import queue
 import logging
 import hashlib
 import threading
@@ -48,26 +49,99 @@ from .config import write_log, config, get_current_user_agent, read_subdl_api_ke
 logging.getLogger("PIL").setLevel(logging.WARNING)
 
 
+SERVICEAPP_GUARD_FILE = "/etc/enigma2/mystreamer/serviceapp_guard.json"
+
+
+def _load_serviceapp_guard():
+    try:
+        if os.path.isfile(SERVICEAPP_GUARD_FILE):
+            with open(SERVICEAPP_GUARD_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict):
+                    return data
+    except Exception:
+        pass
+    return {}
+
+
+def _save_serviceapp_guard(data):
+    try:
+        folder = os.path.dirname(SERVICEAPP_GUARD_FILE)
+        if folder and not os.path.exists(folder):
+            os.makedirs(folder, exist_ok=True)
+        with open(SERVICEAPP_GUARD_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+def _is_serviceapp_blocked():
+    data = _load_serviceapp_guard()
+    if data.get("disabled"):
+        return True
+    in_flight = data.get("in_flight")
+    if in_flight in (5001, 5002):
+        _save_serviceapp_guard({
+            "disabled": True,
+            "in_flight": 0,
+            "crashed_player": int(in_flight),
+        })
+        write_log(
+            f"ServiceApp crash guard triggered: previous playService({in_flight}) crashed; disabling 5001/5002 and forcing 4097."
+        )
+        return True
+    return False
+
+
+def _mark_serviceapp_in_flight(player_type):
+    if player_type in (5001, 5002):
+        _save_serviceapp_guard({
+            "disabled": False,
+            "in_flight": int(player_type),
+        })
+
+
+def _clear_serviceapp_in_flight():
+    data = _load_serviceapp_guard()
+    if data.get("in_flight"):
+        data["in_flight"] = 0
+        data["disabled"] = bool(data.get("disabled", False))
+        _save_serviceapp_guard(data)
+
+
+def _reset_serviceapp_guard():
+    try:
+        if os.path.exists(SERVICEAPP_GUARD_FILE):
+            os.remove(SERVICEAPP_GUARD_FILE)
+    except Exception:
+        _save_serviceapp_guard({"disabled": False, "in_flight": 0})
+
+
 def _get_available_players():
     """Return available Enigma2 player service IDs without triggering ServiceApp null-options crash."""
     available = {4097}
+    if _is_serviceapp_blocked():
+        write_log("_get_available_players: ServiceApp disabled by crash guard; using 4097 only.")
+        return available
     try:
+        from Plugins.SystemPlugins.ServiceApp import serviceapp as _sa_mod  # noqa: F401
         from Plugins.SystemPlugins.ServiceApp import serviceapp_client
+        if not hasattr(config.plugins, "serviceapp"):
+            write_log("_get_available_players: config.plugins.serviceapp missing; using 4097 only.")
+            return available
         if serviceapp_client.isExtEplayer3Available():
             available.add(5002)
         if serviceapp_client.isGstPlayerAvailable():
             available.add(5001)
         return available
-    except Exception:
-        pass
-    has_serviceapp = os.path.isfile(
-        "/usr/lib/enigma2/python/Plugins/SystemPlugins/ServiceApp/serviceapp.so")
-    if has_serviceapp:
-        if os.path.isfile("/usr/bin/exteplayer3"):
-            available.add(5002)
-        if os.path.isfile("/usr/bin/gstplayer_gst-1.0"):
-            available.add(5001)
-    return available
+    except Exception as e:
+        write_log(f"_get_available_players: ServiceApp unavailable ({type(e).__name__}: {e})")
+        return available
 from .res_utils import get_adapted_skin, scale_coord, is_wqhd
 from .version import PLUGIN_NAME, PLUGIN_VERSION, PLUGIN_AUTHOR, PLUGIN_DESCRIPTION
 from .favorites import is_favorite, toggle_favorite, get_favorites
@@ -769,8 +843,8 @@ class MyStreamerSettings(ConfigListScreen, Screen):
                 "When enabled, an entry for MyStreamer is shown directly in the main Enigma2 menu."
             ),
             "View Style": (
-                "View Style (Grid / List)",
-                "Switch between modern Grid cards (Netflix poster view) or classic vertical List view."
+                "View Style (Grid / List / Single Row + Backdrop)",
+                "Choose Grid cards, vertical List, or VSTREAM-style Single Row with full-top Backdrop."
             ),
             "Highlight Animation Effect": (
                 "Highlight Animation Effect",
@@ -843,9 +917,13 @@ class MyStreamerSettings(ConfigListScreen, Screen):
 
     def saveConfig(self):
         old_view = config.plugins.mystreamer.view_style.value
+        old_player = config.plugins.mystreamer.player.value
         for x in self["config"].list:
             x[1].save()
         configfile.save()
+        new_player = config.plugins.mystreamer.player.value
+        if new_player != old_player or (new_player in ("5001", "5002") and _load_serviceapp_guard().get("disabled")):
+            _reset_serviceapp_guard()
         if hasattr(config.plugins.mystreamer, "subdl_api_key"):
             try:
                 save_subdl_api_key(config.plugins.mystreamer.subdl_api_key.value)
@@ -931,7 +1009,7 @@ def generate_provider_list_skin():
 
 class MainProvidersScreen(Screen):
     def __init__(self, session):
-        self.is_grid = config.plugins.mystreamer.view_style.value == "grid"
+        self.is_grid = config.plugins.mystreamer.view_style.value in ("grid", "backdrop_row")
         self.ITEMS_PER_PAGE = 15
         self.cols = 5
         if self.is_grid:
@@ -1391,10 +1469,7 @@ class MainProvidersScreen(Screen):
             self.update_selection()
 
     def open_favorites(self):
-        if config.plugins.mystreamer.view_style.value == "grid":
-            self.session.open(FavoritesGridScreen)
-        else:
-            self.session.open(FavoritesListScreen)
+        self.session.open(_get_favorites_screen_class())
 
     def open_downloads(self):
         self.session.open(DownloaderScreen)
@@ -1409,7 +1484,10 @@ class MainProvidersScreen(Screen):
             self.open_downloads()
         else:
             scraper.set_provider(provider["id"])
-            self.session.open(CategoriesScreen, provider["title"])
+            if config.plugins.mystreamer.view_style.value == "backdrop_row":
+                self.session.open(VStreamStyleBrowserScreen, provider["title"])
+            else:
+                self.session.open(CategoriesScreen, provider["title"])
 
     def on_ok_list(self):
         selected = self["menu"].getCurrent()
@@ -1425,7 +1503,10 @@ class MainProvidersScreen(Screen):
                 (item for item in self.providers if item["id"] == item_id), None)
             if provider:
                 scraper.set_provider(provider["id"])
-                self.session.open(CategoriesScreen, provider["title"])
+                if config.plugins.mystreamer.view_style.value == "backdrop_row":
+                    self.session.open(VStreamStyleBrowserScreen, provider["title"])
+                else:
+                    self.session.open(CategoriesScreen, provider["title"])
 
 
 # ==============================================================================
@@ -1581,7 +1662,7 @@ PROVIDER_DIRECTORY = {
         "notes": "موقع سيما كلوب (CimaClub) لمشاهدة وتحميل أحدث الأفلام والمسلسلات الأجنبية والعربية والتركية والآسيوية والأنمي بجودات متعددة."
     },
     "moviztime": {
-        "url": "https://moviztime.life",
+        "url": "https://moviztime.world",
         "type": "أفلام ومسلسلات أجنبية وآسيوية وأنمي (VOD / Movies / Series / Anime)",
         "qualities": "1080p FHD, 720p HD, WEB-DL, BluRay",
         "features": "مشاهدة مباشرة فائقة السرعة عبر سيرفرات VidHLS، تصنيفات IMDb Top 250، مسلسلات وحلقات كاملة.",
@@ -1593,6 +1674,13 @@ PROVIDER_DIRECTORY = {
         "qualities": "1080p FHD, 720p HD, WEB-DL",
         "features": "مشاهدة مباشرة وسريعة عبر سيرفرات متعددة (HDUp, HDVK, Ok.ru, Film77, Vidoba, VidSpeed, MP4Plus)، مسلسلات وحلقات كاملة.",
         "notes": "موقع كرمالك (Kirmalk) لمشاهدة أحدث المسلسلات المصرية والخليجية والشامية والتركية والهندية والأفلام العربية بجودة عالية."
+    },
+    "vstream": {
+        "url": "https://api.purstream.now",
+        "type": "أفلام ومسلسلات فرنسية ومتعددة اللغات (VOD / Movies / Series)",
+        "qualities": "1080p FHD, 720p HD, HLS, MP4",
+        "features": "كتالوج مباشر وسريع عبر API مع روابط بث مباشرة وترجمات VTT/SRT متعددة اللغات (VF / VOSTFR / EN).",
+        "notes": "مصدر vStream لمشاهدة أحدث الأفلام والمسلسلات عبر api.purstream.now بدعم كامل لإضافة VSTREAM المستقلة."
     },
 }
 
@@ -1840,7 +1928,7 @@ def generate_category_list_skin():
 
 class CategoriesScreen(Screen):
     def __init__(self, session, provider_name):
-        self.is_grid = config.plugins.mystreamer.view_style.value == "grid"
+        self.is_grid = config.plugins.mystreamer.view_style.value in ("grid", "backdrop_row")
         self.ITEMS_PER_PAGE = 15
         self.cols = 5
         if self.is_grid:
@@ -2109,8 +2197,7 @@ class CategoriesScreen(Screen):
         if is_live_matches_category(c.get("title"), c.get("url")):
             self.session.open(LiveEventsScreen, c["title"], c["url"])
             return
-        self.session.open(ItemGridScreen if config.plugins.mystreamer.view_style.value ==
-                          "grid" else ItemListScreen, c["title"], c["url"])
+        self.session.open(_get_item_screen_class(), c["title"], c["url"])
 
     def select_category_list(self):
         sel = self["menu"].getCurrent()
@@ -2119,10 +2206,7 @@ class CategoriesScreen(Screen):
             if is_live_matches_category(title, url):
                 self.session.open(LiveEventsScreen, title, url)
                 return
-            if config.plugins.mystreamer.view_style.value == "grid":
-                self.session.open(ItemGridScreen, title, url)
-            else:
-                self.session.open(ItemListScreen, title, url)
+            self.session.open(_get_item_screen_class(), title, url)
 
     def open_settings(self):
         self.session.open(MyStreamerSettings)
@@ -2154,9 +2238,7 @@ class CategoriesScreen(Screen):
         search_url = scraper.get_search_url(query_str)
         if not search_url:
             search_url = f"search://{scraper.get_provider_id()}/{urllib.parse.quote(query_str)}"
-        view_is_grid = (config.plugins.mystreamer.view_style.value == "grid")
-        screen_cls = ItemGridScreen if view_is_grid else ItemListScreen
-        self.session.open(screen_cls, f"Search: {query_str}", search_url)
+        self.session.open(_get_item_screen_class(), f"Search: {query_str}", search_url)
 
 # ==============================================================================
 # PARAMETRIZED GRID SYSTEM (Core Engine for both Items and Episodes)
@@ -2573,8 +2655,7 @@ class BaseGridScreen(Screen):
         if item.get("type") == "pagination":
             self.handle_pagination(item["url"])
         elif item.get("type") == "series" or item.get("is_series"):
-            self.session.open(
-                EpisodeGridScreen if config.plugins.mystreamer.view_style.value == "grid" else EpisodeListScreen, item)
+            self.session.open(_get_episode_screen_class(), item)
         else:
             self.session.open(ItemDetailScreen, item)
 
@@ -2713,6 +2794,1746 @@ class EpisodeGridScreen(BaseGridScreen):
         self.current_index = 0
         self.current_page = 0
         self.render_page()
+
+
+# ==============================================================================
+# VSTREAM-STYLE SINGLE ROW + BACKDROP SYSTEM
+# ==============================================================================
+_HERO_FADE_MASKS = {}
+
+
+def _get_hero_fade_mask(size):
+    """Build and cache a left + bottom smooth alpha fade mask for the hero backdrop."""
+    if size not in _HERO_FADE_MASKS:
+        from PIL import Image, ImageChops
+        w, h = size
+        side = Image.new("L", (w, 1))
+        side_span = max(1, w * 50 // 100)
+        side_start = w * 15 // 100
+        side.putdata([
+            max(0, min(220, (x - side_start) * 220 // side_span))
+            for x in range(w)
+        ])
+        foot = Image.new("L", (1, h))
+        foot_span = max(1, h * 45 // 100)
+        foot.putdata([
+            min(255, (h - 1 - y) * 255 // foot_span)
+            for y in range(h)
+        ])
+        _HERO_FADE_MASKS[size] = ImageChops.multiply(
+            side.resize(size), foot.resize(size))
+    return _HERO_FADE_MASKS[size]
+
+
+class _RowPicturePool:
+    """Two-worker LIFO queue so newest row posters and hero backdrops always load first."""
+
+    def __init__(self, workers=2):
+        self.jobs = queue.LifoQueue()
+        self.open = True
+        self._workers = workers
+        for _ in range(workers):
+            threading.Thread(target=self._run, daemon=True).start()
+
+    def add(self, work, *args):
+        if self.open:
+            self.jobs.put((work, args))
+
+    def close(self):
+        self.open = False
+        for _ in range(self._workers):
+            self.jobs.put((None, ()))
+
+    def _run(self):
+        while self.open:
+            work, args = self.jobs.get()
+            if work and self.open:
+                try:
+                    work(*args)
+                except Exception as e:
+                    write_log(f"BackdropRow worker error: {e}")
+
+
+def _get_item_screen_class():
+    style = config.plugins.mystreamer.view_style.value
+    if style == "backdrop_row":
+        return ItemBackdropRowScreen
+    return ItemGridScreen if style == "grid" else ItemListScreen
+
+
+def _get_episode_screen_class():
+    style = config.plugins.mystreamer.view_style.value
+    if style == "backdrop_row":
+        return EpisodeBackdropRowScreen
+    return EpisodeGridScreen if style == "grid" else EpisodeListScreen
+
+
+def _get_favorites_screen_class():
+    style = config.plugins.mystreamer.view_style.value
+    if style == "backdrop_row":
+        return FavoritesBackdropRowScreen
+    return FavoritesGridScreen if style == "grid" else FavoritesListScreen
+
+
+def generate_backdrop_row_skin(screen_name="ItemBackdropRowScreen"):
+    glow_hex = get_glow_hex()
+    cols, row_x, row_y, step, card_w, card_h = 8, 70, 600, 224, 200, 296
+    skin = f'<screen name="{screen_name}" position="center,center" size="1920,1080" backgroundColor="#0E0E12" flags="wfNoBorder">\n'
+    skin += '<eLabel position="0,0" size="1920,1080" backgroundColor="#0E0E12" zPosition="-2" />\n'
+    skin += '<widget name="hero" position="520,0" size="1400,620" alphatest="off" zPosition="0" />\n'
+    skin += f'<eLabel position="0,0" size="1920,4" backgroundColor="{glow_hex}" zPosition="10" />\n'
+    skin += f'<widget name="provider_name" position="70,20" size="700,32" font="Regular;24" foregroundColor="{glow_hex}" transparent="1" zPosition="5" />\n'
+    skin += f'<widget name="header" position="70,54" size="1100,42" font="Regular;32" foregroundColor="{glow_hex}" transparent="1" zPosition="5" />\n'
+    skin += f'<widget name="clock" position="1640,20" size="210,36" font="Regular;30" foregroundColor="{glow_hex}" halign="right" transparent="1" zPosition="5" />\n'
+    skin += '<widget name="page_info" position="1500,58" size="350,34" font="Regular;24" foregroundColor="#B8B8C4" halign="right" transparent="1" zPosition="5" />\n'
+
+    skin += '<widget name="hero_title" position="70,122" size="860,124" font="Regular;46" foregroundColor="#FFFFFF" valign="bottom" transparent="1" zPosition="5" />\n'
+    skin += '<widget name="hero_meta" position="70,256" size="860,36" font="Regular;24" foregroundColor="#46D369" transparent="1" zPosition="5" />\n'
+    skin += '<widget name="hero_plot" position="70,304" size="780,216" font="Regular;23" foregroundColor="#D8D8DC" transparent="1" zPosition="5" />\n'
+    skin += '<widget name="row_title" position="70,544" size="1300,38" font="Regular;26" foregroundColor="#FFFFFF" transparent="1" zPosition="5" />\n'
+
+    for c in range(cols):
+        x = row_x + c * step
+        y = row_y
+        skin += f'<widget name="sel_{c}" position="{x - 7},{y - 7}" size="{card_w + 14},{card_h + 14}" backgroundColor="{glow_hex}" cornerRadius="12" zPosition="1" />\n'
+        skin += f'<widget name="card_{c}" position="{x},{y}" size="{card_w},{card_h}" font="Regular;20" foregroundColor="#C8C8D0" backgroundColor="#1B1D28" halign="center" valign="center" cornerRadius="8" zPosition="2" />\n'
+        skin += f'<widget name="poster_{c}" position="{x},{y}" size="{card_w},{card_h}" alphatest="off" cornerRadius="8" zPosition="3" />\n'
+        skin += f'<widget name="quality_{c}" position="{x + 6},{y + 6}" size="70,24" font="Regular;16" backgroundColor="#151722" foregroundColor="#00E5FF" halign="center" valign="center" zPosition="4" transparent="0" cornerRadius="4" />\n'
+        skin += f'<widget name="rating_{c}" position="{x + 124},{y + 6}" size="70,24" font="Regular;16" backgroundColor="#151722" foregroundColor="#FFB800" halign="center" valign="center" zPosition="4" transparent="0" cornerRadius="4" />\n'
+        skin += f'<widget name="fav_{c}" position="{x + 154},{y + 252}" size="38,38" pixmap="{FAV_HEART_PATH}" alphatest="blend" zPosition="5" />\n'
+        skin += f'<widget name="title_{c}" position="{x - 4},{y + card_h + 8}" size="{card_w + 8},64" font="Regular;20" foregroundColor="#E2E4EC" halign="center" valign="top" transparent="1" zPosition="3" />\n'
+
+    skin += '<eLabel position="70,982" size="1780,4" backgroundColor="#2b2626" cornerRadius="2" zPosition="2" />\n'
+    skin += f'<widget name="scrollbar_thumb" position="70,982" size="200,4" backgroundColor="{glow_hex}" cornerRadius="2" zPosition="3" />\n'
+    skin += render_lukatv_button("key_red", "#e53935", 70, 1005, 250, 50, "Regular;24")
+    skin += render_lukatv_button("key_yellow", "#fdd835", 340, 1005, 250, 50, "Regular;24")
+    skin += '<widget name="status" position="610,1005" size="1240,44" font="Regular;22" foregroundColor="#888888" halign="right" valign="center" transparent="1" zPosition="3" />\n'
+    skin += '</screen>'
+    return get_adapted_skin(skin)
+
+
+class BaseBackdropRowScreen(Screen):
+    """VSTREAM-style single horizontal poster row with faded full-top hero backdrop."""
+
+    COLS = 8
+    CARD_W = 200
+    CARD_H = 296
+    HERO_W = 1400
+    HERO_H = 620
+    TRACK_X = 70
+    TRACK_Y = 982
+    TRACK_W = 1780
+    TRACK_H = 4
+
+    def __init__(self, session, title, screen_name="ItemBackdropRowScreen"):
+        self.skin = generate_backdrop_row_skin(screen_name)
+        Screen.__init__(self, session)
+        self.session = session
+        self.base_title = title
+        self.closed = False
+        self._closed_flag = [False]
+        self.row_items = []
+        self.current_index = 0
+        self.window_start = 0
+        self.row_token = 0
+        self.hero_token = 0
+        self._asked_posters = {}
+        self._sheet_cache = {}
+        self.is_favorites_view = False
+
+        self["hero"] = Pixmap()
+        self["provider_name"] = Label(f"Provider: {get_active_provider_title()}")
+        self["header"] = Label(title)
+        self["clock"] = Label(time.strftime("%H:%M:%S"))
+        self["page_info"] = Label("")
+        self["hero_title"] = Label("")
+        self["hero_meta"] = Label("")
+        self["hero_plot"] = Label("")
+        self["row_title"] = Label(title)
+        self["scrollbar_thumb"] = Label("")
+        self["key_red"] = Label("Back")
+        self["key_yellow"] = Label("FAV")
+        self["status"] = Label("Loading...")
+
+        self.pic_pool = _RowPicturePool(workers=2)
+        self.picloads = []
+        for c in range(self.COLS):
+            self[f"sel_{c}"] = Label("")
+            self[f"sel_{c}"].hide()
+            self[f"card_{c}"] = Label("")
+            self[f"card_{c}"].hide()
+            self[f"poster_{c}"] = Pixmap()
+            self[f"poster_{c}"].hide()
+            self[f"quality_{c}"] = Label("")
+            self[f"quality_{c}"].hide()
+            self[f"rating_{c}"] = Label("")
+            self[f"rating_{c}"].hide()
+            self[f"fav_{c}"] = Pixmap()
+            self[f"fav_{c}"].hide()
+            self[f"title_{c}"] = Label("")
+            pl = ePicLoad()
+            pl.PictureData.get().append(self._make_poster_cb(c))
+            self.picloads.append(pl)
+
+        self.hero_picload = ePicLoad()
+        self.hero_picload.PictureData.get().append(self._show_hero_cb)
+
+        self.clock_timer = eTimer()
+        self.clock_timer.callback.append(self._update_clock)
+        self.clock_timer.start(1000)
+
+        self.hero_timer = eTimer()
+        self.hero_timer.callback.append(self._start_hero)
+
+        self["actions"] = ActionMap([
+            "DirectionActions", "OkCancelActions", "ColorActions", "ChannelSelectBaseActions"
+        ], {
+            "left": lambda: self.move_cursor(-1),
+            "right": lambda: self.move_cursor(1),
+            "up": lambda: self.move_cursor(-self.COLS),
+            "down": lambda: self.move_cursor(self.COLS),
+            "prevBouquet": lambda: self.move_cursor(-self.COLS),
+            "nextBouquet": lambda: self.move_cursor(self.COLS),
+            "ok": self.on_ok,
+            "cancel": self.close,
+            "red": self.close,
+            "yellow": self.toggle_fav,
+        }, -1)
+
+        self.onLayoutFinish.append(self._on_ready)
+        self.onClose.append(self._cleanup)
+
+    def _on_ready(self):
+        for name in ("hero_title", "hero_plot"):
+            if name in self:
+                set_label_wrap(self[name], True)
+        for c in range(self.COLS):
+            if f"title_{c}" in self:
+                set_label_wrap(self[f"title_{c}"], True)
+        self.load_data()
+
+    def _cleanup(self):
+        if hasattr(self, "_closed_flag"):
+            self._closed_flag[0] = True
+        self.closed = True
+        try:
+            self.clock_timer.stop()
+        except Exception:
+            pass
+        try:
+            self.hero_timer.stop()
+        except Exception:
+            pass
+        try:
+            self.pic_pool.close()
+        except Exception:
+            pass
+        for pic in list(getattr(self, "picloads", [])):
+            try:
+                pic.PictureData.get().clear()
+            except Exception:
+                pass
+        hero_pic = getattr(self, "hero_picload", None)
+        if hero_pic is not None:
+            try:
+                hero_pic.PictureData.get().clear()
+            except Exception:
+                pass
+
+    def _update_clock(self):
+        if not getattr(self, "closed", True) and "clock" in self:
+            self["clock"].setText(time.strftime("%H:%M:%S"))
+
+    def _make_poster_cb(self, idx):
+        closed_flag = self._closed_flag
+
+        def _cb(picInfo=None):
+            if closed_flag[0] or getattr(self, "closed", True):
+                return
+            if self._asked_posters.get(idx) != self.row_token:
+                return
+            ptr = self.picloads[idx].getData()
+            w = self.get(f"poster_{idx}")
+            if ptr and w and getattr(w, "instance", None):
+                w.instance.setPixmap(ptr)
+                w.show()
+        return _cb
+
+    def _show_hero_cb(self, picInfo=None):
+        if self._closed_flag[0] or getattr(self, "closed", True):
+            return
+        ptr = self.hero_picload.getData()
+        w = self.get("hero")
+        if ptr and w and getattr(w, "instance", None):
+            w.instance.setPixmap(ptr)
+            w.show()
+
+    def _current_item(self):
+        if self.row_items and 0 <= self.current_index < len(self.row_items):
+            return self.row_items[self.current_index]
+        return None
+
+    def _format_meta(self, item, sheet_extra=()):
+        if not item:
+            return ""
+        if item.get("type") == "pagination":
+            return "Pagination"
+        kind_map = {"series": "Series", "episode": "Episode", "movie": "Movie"}
+        parts = []
+        if item.get("year") and str(item.get("year")) != "N/A":
+            parts.append(str(item["year"]))
+        parts.append(kind_map.get(item.get("type"), "Movie"))
+        if item.get("quality") and str(item.get("quality")) != "N/A":
+            parts.append(str(item["quality"]))
+        if item.get("rating") and str(item.get("rating")) != "N/A":
+            parts.append(f"★ {item['rating']}")
+        if is_favorite(item):
+            parts.append("Favorite")
+        for extra in sheet_extra:
+            if extra:
+                parts.append(str(extra))
+        return "   •   ".join(parts)
+
+    def render_row(self):
+        if getattr(self, "closed", True):
+            return
+        self.row_token += 1
+        curr_token = self.row_token
+        self.window_start = (self.current_index // self.COLS) * self.COLS if self.row_items else 0
+        total = len(self.row_items)
+        total_pages = max(1, (total + self.COLS - 1) // self.COLS) if total else 1
+        curr_page = (self.current_index // self.COLS) + 1 if total else 1
+        self["page_info"].setText(f"Row {curr_page} / {total_pages}")
+
+        for c in range(self.COLS):
+            idx = self.window_start + c
+            self[f"sel_{c}"].hide()
+            p_w = self[f"poster_{c}"]
+            p_w.hide()
+            if getattr(p_w, "instance", None):
+                p_w.instance.setPixmap(None)
+            if idx < total:
+                item = self.row_items[idx]
+                is_pag = item.get("type") == "pagination"
+                if is_pag:
+                    title_text = "<< PREV PAGE" if item.get("direction") == "prev" else "NEXT PAGE >>"
+                else:
+                    title_text = item.get("title", "")
+                self[f"card_{c}"].setText(title_text)
+                self[f"card_{c}"].show()
+                self[f"title_{c}"].setText(title_text)
+
+                q = item.get("quality", "")
+                if not is_pag and q and q != "N/A":
+                    self[f"quality_{c}"].setText(str(q))
+                    self[f"quality_{c}"].show()
+                else:
+                    self[f"quality_{c}"].hide()
+
+                r = item.get("rating", "")
+                if not is_pag and r and r != "N/A":
+                    self[f"rating_{c}"].setText(f"★ {r}")
+                    self[f"rating_{c}"].show()
+                else:
+                    self[f"rating_{c}"].hide()
+
+                if not is_pag and is_favorite(item):
+                    self[f"fav_{c}"].show()
+                else:
+                    self[f"fav_{c}"].hide()
+
+                if is_pag:
+                    pag_path = PREV_PAGE_PIXMAP_PATH if item.get("direction") == "prev" else NEXT_PAGE_PIXMAP_PATH
+                    if os.path.exists(pag_path):
+                        self._decode_poster(c, pag_path, curr_token)
+                else:
+                    poster_url = item.get("poster")
+                    cached = item.get("cached_poster")
+                    if cached and os.path.exists(cached) and os.path.getsize(cached) > 1000:
+                        self._decode_poster(c, cached, curr_token)
+                    elif poster_url:
+                        self.pic_pool.add(self._poster_worker, c, idx, poster_url, curr_token)
+            else:
+                self[f"card_{c}"].hide()
+                self[f"quality_{c}"].hide()
+                self[f"rating_{c}"].hide()
+                self[f"fav_{c}"].hide()
+                self[f"title_{c}"].setText("")
+
+        self.update_selection()
+
+    def update_selection(self):
+        if getattr(self, "closed", True):
+            return
+        total = len(self.row_items)
+        local_idx = self.current_index - self.window_start if total else -1
+        for c in range(self.COLS):
+            if total and c == local_idx:
+                self[f"sel_{c}"].show()
+            else:
+                self[f"sel_{c}"].hide()
+
+        # Horizontal scrollbar thumb
+        thumb = self.get("scrollbar_thumb")
+        if thumb and getattr(thumb, "instance", None):
+            track_x = scale_coord(self.TRACK_X)
+            track_y = scale_coord(self.TRACK_Y)
+            track_w = scale_coord(self.TRACK_W)
+            track_h = scale_coord(self.TRACK_H)
+            if total > 0:
+                thumb_w = max(scale_coord(80), track_w // max(1, (total + self.COLS - 1) // self.COLS))
+                if total == 1:
+                    thumb_x = track_x
+                else:
+                    max_offset = max(0, track_w - thumb_w)
+                    thumb_x = track_x + int((self.current_index / float(total - 1)) * max_offset)
+            else:
+                thumb_w = track_w
+                thumb_x = track_x
+            thumb.instance.move(ePoint(thumb_x, track_y))
+            thumb.instance.resize(eSize(thumb_w, track_h))
+
+        total_pages = max(1, (total + self.COLS - 1) // self.COLS) if total else 1
+        curr_page = (self.current_index // self.COLS) + 1 if total else 1
+        self["page_info"].setText(f"Row {curr_page} / {total_pages}")
+
+        item = self._current_item()
+        self.hero_token += 1
+        self.hero_timer.stop()
+        if not item:
+            self["hero_title"].setText("")
+            self["hero_meta"].setText("")
+            self["hero_plot"].setText("")
+            self["row_title"].setText(self.base_title)
+            self["hero"].hide()
+            return
+
+        self["row_title"].setText(f"{self.base_title}   ({self.current_index + 1} / {total})")
+        if item.get("type") == "pagination":
+            self["hero_title"].setText("Previous Page" if item.get("direction") == "prev" else "Next Page")
+            self["hero_meta"].setText("Press OK to load")
+            self["hero_plot"].setText("")
+            self["hero"].hide()
+            return
+
+        show_prefix = f"{item['series_title']} - " if item.get("series_title") and item.get("type") == "episode" else ""
+        self["hero_title"].setText(f"{show_prefix}{item.get('title', '')}")
+
+        url_key = item.get("url") or ""
+        cached_sheet = self._sheet_cache.get(url_key) or {}
+        self["hero_meta"].setText(self._format_meta(item, cached_sheet.get("extra", ())))
+        self["hero_plot"].setText(item.get("plot") or cached_sheet.get("overview") or "")
+        self.hero_timer.start(350, True)
+
+    def _poster_worker(self, slot, item_idx, url, token):
+        if getattr(self, "closed", True) or self.row_token != token:
+            return
+        try:
+            url = re.sub(
+                r"^https://www\.themoviedb\.org/t/p/[^/]+/",
+                "https://image.tmdb.org/t/p/w342/",
+                url,
+            )
+            h = hashlib.md5(url.encode("utf-8")).hexdigest()[:12]
+            tw, th = scale_coord(self.CARD_W), scale_coord(self.CARD_H)
+            path = os.path.join(POSTER_CACHE_DIR, f"row_{h}_{tw}x{th}.jpg")
+            if item_idx < len(self.row_items):
+                self.row_items[item_idx]["cached_poster"] = path
+
+            with _get_poster_path_lock(path):
+                if os.path.exists(path) and os.path.getsize(path) > 1000:
+                    ensure_file_is_valid_jpeg(path)
+                else:
+                    r = _fetch_poster_response(url, timeout=10)
+                    if r.status_code != 200 or len(r.content) < 1000:
+                        return
+                    content = ensure_solid_poster(r.content, target_size=(tw, th))
+                    tmp = f"{path}.{threading.get_ident()}.tmp"
+                    with open(tmp, "wb") as f:
+                        f.write(content)
+                    ensure_file_is_valid_jpeg(tmp)
+                    os.replace(tmp, path)
+            if not getattr(self, "closed", True) and self.row_token == token:
+                reactor.callFromThread(self._decode_poster, slot, path, token)
+        except Exception as e:
+            write_log(f"BackdropRow poster error: {e}")
+
+    def _decode_poster(self, slot, path, token):
+        if getattr(self, "closed", True) or self.row_token != token or slot >= len(self.picloads):
+            return
+        try:
+            ensure_file_is_valid_jpeg(path)
+            self._asked_posters[slot] = token
+            tw, th = scale_coord(self.CARD_W), scale_coord(self.CARD_H)
+            self.picloads[slot].setPara((tw, th, 1, 1, 0, 1, "#00101014"))
+            self.picloads[slot].startDecode(path)
+        except Exception as e:
+            write_log(f"BackdropRow decode poster error: {e}")
+
+    def _start_hero(self):
+        item = self._current_item()
+        if not getattr(self, "closed", True) and item and item.get("type") != "pagination":
+            self.pic_pool.add(self._hero_worker, dict(item), self.hero_token)
+
+    def _hero_worker(self, item, token):
+        if getattr(self, "closed", True) or token != self.hero_token:
+            return
+        try:
+            url_key = item.get("url") or ""
+            # Fetch rich metadata for vStream items if missing
+            if url_key.startswith("vstream://item/") and url_key not in self._sheet_cache:
+                try:
+                    vid = scraper.VStreamCatalog.parse(url_key)[0]
+                    if vid:
+                        sheet = scraper.VStreamCatalog().fetch(f"media/{vid}/sheet")
+                        if isinstance(sheet, dict) and sheet:
+                            note = ((sheet.get("note") or {}).get("tmdb") or {}).get("average")
+                            length = (sheet.get("runtime") or {}).get("human") if sheet.get("type") == "movie" else ""
+                            kinds = ", ".join(str(g.get("name")) for g in (sheet.get("categories") or [])[:3])
+                            self._sheet_cache[url_key] = {
+                                "overview": str(sheet.get("overview") or ""),
+                                "extra": [f"{note} %" if note else "", length or "", kinds],
+                            }
+                            reactor.callFromThread(self._update_hero_text, item, token)
+                except Exception as e:
+                    write_log(f"BackdropRow sheet fetch error: {e}")
+
+            if getattr(self, "closed", True) or token != self.hero_token:
+                return
+
+            hw, hh = scale_coord(self.HERO_W), scale_coord(self.HERO_H)
+            ident = url_key or f"{item.get('title', '')}_{item.get('poster', '')}"
+            item_hash = hashlib.md5(ident.encode("utf-8")).hexdigest()[:16]
+            fade_path = os.path.join(POSTER_CACHE_DIR, f"hero_fade_{item_hash}_{hw}x{hh}.jpg")
+
+            with _get_poster_path_lock(fade_path):
+                if os.path.exists(fade_path) and os.path.getsize(fade_path) > 2000:
+                    ensure_file_is_valid_jpeg(fade_path)
+                    reactor.callFromThread(self._decode_hero, fade_path, token)
+                    return
+
+                from io import BytesIO
+                from PIL import Image, ImageOps
+                img_bytes = None
+                src_path = None
+
+                # 1. Item-supplied backdrop (rewrite TMDB size for speed)
+                bd_url = item.get("backdrop") or item.get("series_backdrop") or ""
+                if bd_url and bd_url != item.get("poster"):
+                    bd_url = re.sub(
+                        r"^https://www\.themoviedb\.org/t/p/[^/]+/",
+                        "https://image.tmdb.org/t/p/w1280/",
+                        bd_url,
+                    )
+                    try:
+                        r = _fetch_poster_response(bd_url, timeout=10)
+                        if r.status_code == 200 and len(r.content) > 1000:
+                            img_bytes = r.content
+                    except Exception:
+                        pass
+
+                # 2. External backdrop resolver (TMDB / TVMaze)
+                if not img_bytes and token == self.hero_token and not getattr(self, "closed", True):
+                    try:
+                        src_path = backdrop_resolver.resolve_and_prepare_backdrop(
+                            item, {}, POSTER_CACHE_DIR)
+                    except Exception:
+                        src_path = None
+
+                # 3. Fallback to cached or remote poster
+                if not img_bytes and not src_path:
+                    cp = item.get("cached_poster")
+                    if cp and os.path.exists(cp) and os.path.getsize(cp) > 1000:
+                        src_path = cp
+                    elif item.get("poster"):
+                        try:
+                            p_url = re.sub(
+                                r"^https://www\.themoviedb\.org/t/p/[^/]+/",
+                                "https://image.tmdb.org/t/p/w780/",
+                                item["poster"],
+                            )
+                            r = _fetch_poster_response(p_url, timeout=10)
+                            if r.status_code == 200 and len(r.content) > 1000:
+                                img_bytes = r.content
+                        except Exception:
+                            pass
+
+                if getattr(self, "closed", True) or token != self.hero_token:
+                    return
+
+                if img_bytes:
+                    im = Image.open(BytesIO(img_bytes)).convert("RGB")
+                elif src_path and os.path.exists(src_path):
+                    im = Image.open(src_path).convert("RGB")
+                else:
+                    return
+
+                fitted = ImageOps.fit(im, (hw, hh), centering=(0.5, 0.2))
+                faded = Image.composite(
+                    fitted, Image.new("RGB", (hw, hh), (14, 14, 18)), _get_hero_fade_mask((hw, hh)))
+                tmp = f"{fade_path}.{threading.get_ident()}.tmp"
+                faded.save(tmp, "JPEG", quality=88)
+                os.replace(tmp, fade_path)
+
+            if not getattr(self, "closed", True) and token == self.hero_token:
+                reactor.callFromThread(self._decode_hero, fade_path, token)
+        except Exception as e:
+            write_log(f"BackdropRow hero error: {e}")
+
+    def _update_hero_text(self, item, token):
+        if getattr(self, "closed", True) or token != self.hero_token:
+            return
+        cached_sheet = self._sheet_cache.get(item.get("url") or "") or {}
+        self["hero_plot"].setText(item.get("plot") or cached_sheet.get("overview") or "")
+        self["hero_meta"].setText(self._format_meta(item, cached_sheet.get("extra", ())))
+
+    def _decode_hero(self, path, token):
+        if getattr(self, "closed", True) or token != self.hero_token:
+            return
+        try:
+            ensure_file_is_valid_jpeg(path)
+            hw, hh = scale_coord(self.HERO_W), scale_coord(self.HERO_H)
+            self.hero_picload.setPara((hw, hh, 1, 1, 0, 1, "#000E0E12"))
+            self.hero_picload.startDecode(path)
+        except Exception as e:
+            write_log(f"BackdropRow decode hero error: {e}")
+
+    def move_cursor(self, delta):
+        if not self.row_items:
+            return
+        old_idx = self.current_index
+        new_idx = max(0, min(len(self.row_items) - 1, old_idx + delta))
+        if new_idx == old_idx:
+            return
+        old_window = self.window_start
+        self.current_index = new_idx
+        new_window = (new_idx // self.COLS) * self.COLS
+        if new_window != old_window:
+            self.render_row()
+        else:
+            self.update_selection()
+
+    def toggle_fav(self):
+        item = self._current_item()
+        if not item or item.get("type") == "pagination":
+            return
+        now_fav = toggle_favorite(item)
+        if getattr(self, "is_favorites_view", False):
+            self.load_data()
+            return
+        local_idx = self.current_index - self.window_start
+        if 0 <= local_idx < self.COLS:
+            if now_fav:
+                self[f"fav_{local_idx}"].show()
+            else:
+                self[f"fav_{local_idx}"].hide()
+        cached_sheet = self._sheet_cache.get(item.get("url") or "") or {}
+        self["hero_meta"].setText(self._format_meta(item, cached_sheet.get("extra", ())))
+        self["status"].setText(
+            f"Added to Favorites: {item.get('title', '')}" if now_fav
+            else f"Removed from Favorites: {item.get('title', '')}"
+        )
+
+    def load_data(self):
+        pass
+
+    def handle_pagination(self, url):
+        pass
+
+    def on_ok(self):
+        item = self._current_item()
+        if not item:
+            return
+        if item.get("type") == "pagination":
+            self.handle_pagination(item["url"])
+        elif item.get("type") == "series" or item.get("is_series"):
+            self.session.open(_get_episode_screen_class(), item)
+        else:
+            self.session.open(ItemDetailScreen, item)
+
+
+class ItemBackdropRowScreen(BaseBackdropRowScreen):
+    def __init__(self, session, cat_title, cat_url):
+        self.cat_url = cat_url
+        BaseBackdropRowScreen.__init__(self, session, cat_title, "ItemBackdropRowScreen")
+
+    def load_data(self):
+        self["status"].setText("Loading items...")
+
+        def _fetch():
+            items = scraper.get_items_list(self.cat_url)
+            reactor.callFromThread(self._update_ui, items)
+
+        threading.Thread(target=_fetch, daemon=True).start()
+
+    def _update_ui(self, items):
+        if getattr(self, "closed", True):
+            return
+        if items and any(isinstance(it, dict) and it.get("is_match") for it in items):
+            self.session.openWithCallback(
+                self.close, LiveEventsScreen, self.base_title, self.cat_url)
+            return
+        self.row_items = items or []
+        self.current_index = 0
+        self.window_start = 0
+        self.render_row()
+        self["status"].setText(
+            f"{len(self.row_items)} items | < >: Scroll | CH+/-: Page | OK: Open | YELLOW: Fav"
+            if self.row_items else "No items found."
+        )
+
+    def handle_pagination(self, url):
+        self.cat_url = url
+        self.load_data()
+
+
+class EpisodeBackdropRowScreen(BaseBackdropRowScreen):
+    def __init__(self, session, series_item):
+        self.series_item = series_item
+        self.series_url = series_item.get("url")
+        BaseBackdropRowScreen.__init__(
+            self, session, series_item.get("title", "Episodes"), "EpisodeBackdropRowScreen")
+
+    def load_data(self):
+        self["status"].setText("Loading episodes...")
+
+        def _fetch():
+            episodes = scraper.get_series_episodes(self.series_url)
+            reactor.callFromThread(self._update_ui, episodes)
+
+        threading.Thread(target=_fetch, daemon=True).start()
+
+    def _update_ui(self, episodes):
+        if getattr(self, "closed", True):
+            return
+        episodes = episodes or []
+        for ep in episodes:
+            if not ep.get("poster"):
+                ep["poster"] = self.series_item.get("poster")
+            if not ep.get("series_title"):
+                ep["series_title"] = self.series_item.get("title")
+            if not ep.get("series_poster"):
+                ep["series_poster"] = self.series_item.get("poster")
+            if not ep.get("series_backdrop"):
+                ep["series_backdrop"] = self.series_item.get("backdrop")
+            if not ep.get("type"):
+                ep["type"] = "episode"
+        self.row_items = episodes
+        self.current_index = 0
+        self.window_start = 0
+        self.render_row()
+        self["status"].setText(
+            f"{len(self.row_items)} items | < >: Scroll | OK: Open | YELLOW: Fav"
+            if self.row_items else "No episodes found."
+        )
+
+
+class _VStreamShelf:
+    """A shelf/row of items that grows page by page seamlessly."""
+
+    def __init__(self, title, url=None, items=None, limit=0, kind="category"):
+        self.title = title
+        self.url = url
+        self.items = list(items or [])
+        self.limit = limit
+        self.kind = kind
+        self.pos = 0
+        self.busy = False
+        self.failed = False
+
+
+class _VStreamView:
+    """grid=True shows one shelf on all rows; grid=False shows one shelf per row."""
+
+    def __init__(self, kind, shelves, grid, active_menu_key=""):
+        self.kind = kind
+        self.shelves = shelves
+        self.grid = grid
+        self.active_menu_key = active_menu_key or kind
+        self.row = 0
+        self.top = 0
+
+    @property
+    def shelf(self):
+        if not self.shelves:
+            return _VStreamShelf("", items=[])
+        idx = 0 if self.grid else max(0, min(self.row, len(self.shelves) - 1))
+        return self.shelves[idx]
+
+
+def _pick_vstream_sidebar_icon(cat):
+    """Map a provider category dict to one of the monochrome VSTREAM sidebar icons."""
+    text = f"{(cat or {}).get('title', '')} {(cat or {}).get('logo', '')}".lower()
+    if any(k in text for k in ("film", "movie", "افلام", "أفلام", "فيلم")):
+        return "vs_movies.png"
+    if any(k in text for k in ("série", "serie", "series", "مسلسل", "دراما", "drama", "tv")):
+        return "vs_series.png"
+    if any(k in text for k in ("top", "anime", "انمي", "أنمي", "كرتون", "cartoon", "live", "مباريات", "بث", "قنوات", "koora")):
+        return "vs_top.png"
+    return "vs_genres.png"
+
+
+def _make_vstream_genre_tile(n, size, path):
+    """Create a smooth gradient card JPEG for a genre entry."""
+    import colorsys
+    from PIL import Image
+    ends = [
+        tuple(int(255 * v) for v in colorsys.hsv_to_rgb((n * 0.137) % 1, 0.75, light))
+        for light in (0.75, 0.22)
+    ]
+    mask = Image.new("L", (1, 64))
+    mask.putdata([y * 4 for y in range(64)])
+    Image.composite(
+        Image.new("RGB", size, ends[1]),
+        Image.new("RGB", size, ends[0]),
+        mask.resize(size),
+    ).save(path, "JPEG", quality=88)
+    return path
+
+
+def generate_vstream_browser_skin(screen_name="VStreamStyleBrowserScreen"):
+    cols, rows = 9, 2
+    x0, step, w, h = 150, 194, 180, 264
+    row_y = (610, 936)
+    side_open = 360
+    menu_slots = 8
+
+    skin = f'<screen name="{screen_name}" position="center,center" size="1920,1080" title="MyStreamer" backgroundColor="#0E0E12" flags="wfNoBorder">\n'
+    skin += '<eLabel position="0,0" size="1920,1080" backgroundColor="#0E0E12" zPosition="-2" />\n'
+    skin += '<widget name="hero" position="520,0" size="1400,600" alphatest="off" zPosition="0" />\n'
+
+    # Collapsible left sidebar
+    skin += f'<widget name="panel" position="0,0" size="{side_open},1080" backgroundColor="#050507" zPosition="10" />\n'
+    skin += '<widget name="menu_up" position="29,166" size="38,30" font="Regular;22" foregroundColor="#888894" halign="center" valign="center" transparent="1" zPosition="13" />\n'
+    skin += '<widget name="menu_down" position="29,886" size="38,30" font="Regular;22" foregroundColor="#888894" halign="center" valign="center" transparent="1" zPosition="13" />\n'
+    for i in range(menu_slots):
+        y = 214 + i * 82
+        skin += f'<widget name="focus_{i}" position="14,{y}" size="{side_open - 28},66" backgroundColor="#E50914" cornerRadius="33" zPosition="11" />\n'
+        skin += f'<widget name="mark_{i}" position="0,{y + 15}" size="6,36" backgroundColor="#E50914" zPosition="12" />\n'
+        skin += f'<widget name="icon_{i}" position="29,{y + 14}" size="38,38" alphatest="blend" scale="1" zPosition="13" />\n'
+        skin += f'<widget name="menu_{i}" position="94,{y}" size="244,66" font="Regular;28" foregroundColor="#FFFFFF" valign="center" transparent="1" zPosition="13" />\n'
+
+    # Top bar & Hero text
+    skin += '<widget name="brand" position="150,38" size="900,50" font="Regular;38" foregroundColor="#E50914" transparent="1" zPosition="5" />\n'
+    skin += '<widget name="clock" position="1700,40" size="170,48" font="Regular;34" foregroundColor="#FFFFFF" halign="right" transparent="1" zPosition="5" />\n'
+    skin += '<widget name="hero_title" position="150,120" size="900,132" font="Regular;52" foregroundColor="#FFFFFF" valign="bottom" transparent="1" zPosition="5" />\n'
+    skin += '<widget name="hero_meta" position="150,262" size="900,36" font="Regular;25" foregroundColor="#46D369" transparent="1" zPosition="5" />\n'
+    skin += '<widget name="hero_plot" position="150,310" size="780,144" font="Regular;25" foregroundColor="#D8D8DC" transparent="1" zPosition="5" />\n'
+    skin += '<widget name="hero_info" position="150,490" size="1300,34" font="Regular;25" foregroundColor="#FFB800" transparent="1" zPosition="5" />\n'
+
+    # 9x2 poster rows (active row anchored at y=610, next row peeks at y=936)
+    for r, y in enumerate(row_y):
+        skin += f'<widget name="row_{r}" position="150,{y - 54}" size="1500,40" font="Regular;30" foregroundColor="#FFFFFF" transparent="1" zPosition="5" />\n'
+        for c in range(cols):
+            x = x0 + c * step
+            skin += f'<widget name="sel_{r}_{c}" position="{x - 6},{y - 6}" size="{w + 12},{h + 12}" backgroundColor="#FFFFFF" cornerRadius="12" zPosition="1" />\n'
+            skin += f'<widget name="card_{r}_{c}" position="{x},{y}" size="{w},{h}" font="Regular;21" foregroundColor="#C8C8D0" backgroundColor="#1E1E26" halign="center" valign="center" zPosition="2" />\n'
+            skin += f'<widget name="poster_{r}_{c}" position="{x},{y}" size="{w},{h}" alphatest="off" cornerRadius="8" zPosition="3" />\n'
+            skin += f'<widget name="tag_{r}_{c}" position="{x},{y + h - 40}" size="{w},40" font="Regular;22" foregroundColor="#FFFFFF" backgroundColor="#0E0E12" halign="center" valign="center" zPosition="4" />\n'
+            skin += f'<widget name="fav_{r}_{c}" position="{x + w - 42},{y + 8}" size="34,34" pixmap="{FAV_HEART_PATH}" alphatest="blend" zPosition="5" />\n'
+
+    skin += '</screen>'
+    return get_adapted_skin(skin)
+
+
+class VStreamStyleBrowserScreen(Screen):
+    """Unified VSTREAM-style browser: collapsible sidebar with provider categories, hero backdrop, and 9x2 shelves."""
+
+    COLS = 9
+    ROWS = 2
+    W = 180
+    H = 264
+    HERO = (1400, 600)
+    SIDE = 96
+    SIDE_OPEN = 360
+    MENU_SLOTS = 8
+    TOP_QUERY = "catalog?types=%s&sortBy=best-rated"
+    NEW_QUERY = "catalog?types=%s&sortBy=recently-added"
+
+    def __init__(self, session, provider_title, favorites_only=False):
+        self.skin = generate_vstream_browser_skin("VStreamStyleBrowserScreen")
+        Screen.__init__(self, session)
+        self.session = session
+        self.provider_title = provider_title
+        self.provider_id = scraper.get_provider_id()
+        self.favorites_only = favorites_only
+        self.closed = False
+        self._closed_flag = [False]
+        self.started = None
+        self.row_token = 0
+        self.hero_token = 0
+        self.in_menu = False
+        self.menu_pos = 0
+        self.menu_top = 0
+        self.categories = []
+        self.menu_items = []
+        self._icon_pixmaps = {}
+        self._sheet_cache = {}
+        self._cells = {}
+        self._asked = {}
+        self._fav_urls = set()
+        self.stack = []
+        self.view = _VStreamView("favorites" if favorites_only else "home", [], True, "favorites" if favorites_only else "home")
+
+        self["hero"] = Pixmap()
+        self["panel"] = Label("")
+        self["menu_up"] = Label("")
+        self["menu_down"] = Label("")
+        self["brand"] = Label(str(provider_title or "MyStreamer").upper())
+        self["clock"] = Label(time.strftime("%H:%M"))
+        self["hero_title"] = Label("")
+        self["hero_meta"] = Label("")
+        self["hero_plot"] = Label("")
+        self["hero_info"] = Label("")
+
+        for i in range(self.MENU_SLOTS):
+            self[f"focus_{i}"] = Label("")
+            self[f"mark_{i}"] = Label("")
+            self[f"icon_{i}"] = Pixmap()
+            self[f"menu_{i}"] = Label("")
+
+        self.pic_pool = _RowPicturePool(workers=2)
+        self.pics = {}
+        for r in range(self.ROWS):
+            self[f"row_{r}"] = Label("")
+            for c in range(self.COLS):
+                self[f"sel_{r}_{c}"] = Label("")
+                self[f"card_{r}_{c}"] = Label("")
+                self[f"poster_{r}_{c}"] = Pixmap()
+                self[f"tag_{r}_{c}"] = Label("")
+                self[f"fav_{r}_{c}"] = Pixmap()
+                self.pics[(r, c)] = self._make_loader((r, c), f"poster_{r}_{c}")
+        self.pics["hero"] = self._make_loader("hero", "hero")
+
+        self["actions"] = ActionMap([
+            "DirectionActions", "OkCancelActions", "ColorActions", "MenuActions", "ChannelSelectBaseActions"
+        ], {
+            "ok": self.on_ok,
+            "cancel": self.on_back,
+            "red": self.on_back,
+            "yellow": self.toggle_fav,
+            "blue": self.open_search,
+            "menu": self.toggle_menu,
+            "left": self.on_left,
+            "right": self.on_right,
+            "up": self.on_up,
+            "down": self.on_down,
+            "prevBouquet": self.page_up,
+            "nextBouquet": self.page_down,
+        }, -1)
+
+        self.clock_timer = eTimer()
+        self.clock_timer.callback.append(self._tick_clock)
+        self.hero_timer = eTimer()
+        self.hero_timer.callback.append(self._start_hero)
+
+        self.onLayoutFinish.append(self._on_first)
+        self.onClose.append(self._on_stop)
+
+    # -- lifecycle ---------------------------------------------------------------
+    def _make_loader(self, key, widget_name):
+        pic = ePicLoad()
+        closed_flag = self._closed_flag
+
+        def _done(picInfo=None):
+            if closed_flag[0] or getattr(self, "closed", True):
+                return
+            asked = getattr(self, "_asked", None)
+            row_token = getattr(self, "row_token", None)
+            if key != "hero" and (asked is None or asked.get(key) != row_token):
+                return
+            ptr = pic.getData()
+            w = self.get(widget_name)
+            if ptr and w and getattr(w, "instance", None):
+                w.instance.setPixmap(ptr)
+                w.show()
+
+        pic.PictureData.get().append(_done)
+        return pic
+
+    def _on_first(self):
+        for name in ("hero_title", "hero_plot"):
+            if name in self:
+                set_label_wrap(self[name], True)
+        for r in range(self.ROWS):
+            for c in range(self.COLS):
+                set_label_wrap(self[f"card_{r}_{c}"], True)
+        self._load_sidebar_icons()
+        self._build_menu_items([])
+        self._draw()
+        self.clock_timer.start(60, True)
+
+    def _on_stop(self):
+        if hasattr(self, "_closed_flag"):
+            self._closed_flag[0] = True
+        self.closed = True
+        try:
+            self.clock_timer.stop()
+        except Exception:
+            pass
+        try:
+            self.hero_timer.stop()
+        except Exception:
+            pass
+        try:
+            self.pic_pool.close()
+        except Exception:
+            pass
+        for pic in list(getattr(self, "pics", {}).values()):
+            try:
+                pic.PictureData.get().clear()
+            except Exception:
+                pass
+
+    def _tick_clock(self):
+        if getattr(self, "closed", True):
+            return
+        self["clock"].setText(time.strftime("%H:%M"))
+        if self.started is None:
+            self.started = False
+            self.clock_timer.start(60, True)
+        elif not self.started:
+            self.started = True
+            self.clock_timer.start(10000, False)
+            if self.favorites_only:
+                self._fav_urls = {i.get("url") for i in get_favorites()}
+                self.show_view(_VStreamView("favorites", [_VStreamShelf("Favorites", items=get_favorites())], True, "favorites"))
+            else:
+                self._load_categories()
+
+    # -- sidebar menu ------------------------------------------------------------
+    def _load_sidebar_icons(self):
+        for fname in ("vs_search.png", "vs_home.png", "vs_movies.png", "vs_series.png", "vs_top.png", "vs_genres.png", "vs_list.png", "vs_quit.png"):
+            path = get_sel_pixmap_path(os.path.join(CATEGORY_ICON_DIR, fname))
+            if os.path.exists(path):
+                try:
+                    self._icon_pixmaps[fname] = LoadPixmap(path)
+                except Exception:
+                    self._icon_pixmaps[fname] = None
+
+    def _build_menu_items(self, cats):
+        if self.favorites_only:
+            self.menu_items = [
+                {"key": "favorites", "title": "Favorites", "icon": "vs_list.png", "kind": "favorites"},
+                {"key": "quit", "title": "Exit", "icon": "vs_quit.png", "kind": "quit"},
+            ]
+            return
+        items = [
+            {"key": "search", "title": "Search", "icon": "vs_search.png", "kind": "search"},
+            {"key": "home", "title": "Home", "icon": "vs_home.png", "kind": "home"},
+        ]
+        for idx, cat in enumerate(cats or []):
+            if not isinstance(cat, dict) or not cat.get("url"):
+                continue
+            items.append({
+                "key": f"cat_{idx}",
+                "title": str(cat.get("title") or f"Section {idx + 1}"),
+                "icon": _pick_vstream_sidebar_icon(cat),
+                "kind": "category",
+                "url": cat["url"],
+            })
+        if self.provider_id == "vstream":
+            items.append({"key": "top50", "title": "Top 50", "icon": "vs_top.png", "kind": "top50"})
+            items.append({"key": "genres", "title": "Genres", "icon": "vs_genres.png", "kind": "genres"})
+        items.append({"key": "favorites", "title": "Favorites", "icon": "vs_list.png", "kind": "favorites"})
+        items.append({"key": "quit", "title": "Exit", "icon": "vs_quit.png", "kind": "quit"})
+        self.menu_items = items
+        self.menu_pos = min(self.menu_pos, max(0, len(self.menu_items) - 1))
+        self._sync_menu_window()
+
+    def _sync_menu_window(self):
+        total = len(self.menu_items)
+        if total <= self.MENU_SLOTS:
+            self.menu_top = 0
+            return
+        if self.menu_pos < self.menu_top:
+            self.menu_top = self.menu_pos
+        elif self.menu_pos >= self.menu_top + self.MENU_SLOTS:
+            self.menu_top = self.menu_pos - self.MENU_SLOTS + 1
+        max_top = max(0, total - self.MENU_SLOTS)
+        self.menu_top = max(0, min(self.menu_top, max_top))
+
+    def _load_categories(self):
+        self["hero_info"].setText("Loading categories...")
+
+        def _fetch():
+            try:
+                cats = scraper.get_categories() or []
+            except Exception as e:
+                write_log(f"VStreamStyleBrowserScreen categories error: {e}")
+                cats = []
+            reactor.callFromThread(self._on_categories_loaded, cats)
+
+        threading.Thread(target=_fetch, daemon=True).start()
+
+    def _on_categories_loaded(self, cats):
+        if getattr(self, "closed", True):
+            return
+        self.categories = cats or []
+        self._build_menu_items(self.categories)
+        self["hero_info"].setText("")
+        self.show_view(self._build_home_view())
+
+    # -- views -------------------------------------------------------------------
+    def _build_home_view(self):
+        shelves = []
+        prov_favs = get_favorites(self.provider_id)
+        if prov_favs:
+            shelves.append(_VStreamShelf("Favorites", items=prov_favs))
+        if self.provider_id == "vstream":
+            shelves.extend([
+                _VStreamShelf("Films les mieux notés", url="vstream_catalog:" + (self.TOP_QUERY % "movie"), limit=50),
+                _VStreamShelf("Séries les mieux notées", url="vstream_catalog:" + (self.TOP_QUERY % "tv"), limit=50),
+                _VStreamShelf("Séries ajoutées récemment", url="vstream_catalog:" + (self.NEW_QUERY % "tv")),
+                _VStreamShelf("Films ajoutés récemment", url="vstream_catalog:" + (self.NEW_QUERY % "movie")),
+            ])
+        else:
+            for cat in self.categories:
+                if not isinstance(cat, dict) or not cat.get("url"):
+                    continue
+                if is_live_matches_category(cat.get("title"), cat.get("url")):
+                    continue
+                shelves.append(_VStreamShelf(str(cat.get("title") or "Items"), url=cat["url"]))
+        return _VStreamView("home", shelves, grid=False, active_menu_key="home")
+
+    def _open_menu_entry(self, entry):
+        kind = entry.get("kind")
+        if kind == "quit":
+            self.close()
+            return
+        if kind == "search":
+            self.open_search()
+            return
+        if kind == "home":
+            view = self._build_home_view()
+        elif kind == "top50":
+            view = _VStreamView("top50", [
+                _VStreamShelf("Top 50 films", url="vstream_catalog:" + (self.TOP_QUERY % "movie"), limit=50),
+                _VStreamShelf("Top 50 séries", url="vstream_catalog:" + (self.TOP_QUERY % "tv"), limit=50),
+            ], grid=False, active_menu_key=entry["key"])
+        elif kind == "genres":
+            view = _VStreamView("genres", [_VStreamShelf("Genres", url="vstream_genres")], grid=True, active_menu_key=entry["key"])
+        elif kind == "favorites":
+            favs = get_favorites() if self.favorites_only else get_favorites(self.provider_id)
+            view = _VStreamView("favorites", [_VStreamShelf("Favorites", items=favs)], grid=True, active_menu_key=entry["key"])
+        elif kind == "category":
+            url = entry["url"]
+            if is_live_matches_category(entry.get("title"), url):
+                self.session.open(LiveEventsScreen, entry.get("title", "Live"), url)
+                return
+            view = _VStreamView("category", [_VStreamShelf(entry["title"], url=url)], grid=True, active_menu_key=entry["key"])
+        else:
+            return
+        self.stack = []
+        self.in_menu = False
+        self.show_view(view)
+
+    def show_view(self, view):
+        self.view = view
+        self._fav_urls = {i.get("url") for i in (get_favorites() if self.favorites_only else get_favorites(self.provider_id))}
+        self["hero_info"].setText("")
+        self._draw()
+        self._ensure_visible_shelves_loaded()
+
+    def _shelf_at(self, r):
+        view = self.view
+        if not view.shelves:
+            return None, 0
+        if view.grid:
+            return view.shelves[0], (view.top + r) * self.COLS
+        if view.top + r >= len(view.shelves):
+            return None, 0
+        shelf = view.shelves[view.top + r]
+        return shelf, (shelf.pos // self.COLS) * self.COLS
+
+    def _ensure_visible_shelves_loaded(self):
+        for r in range(self.ROWS):
+            shelf, _ = self._shelf_at(r)
+            if shelf and shelf.url and not shelf.items:
+                self._load_shelf(shelf)
+
+    def _load_shelf(self, shelf):
+        if shelf.busy or not shelf.url:
+            return
+        shelf.busy = True
+        url = shelf.url
+
+        def _work():
+            try:
+                if url.startswith("series_ep:"):
+                    got = scraper.get_series_episodes(url[10:]) or []
+                    parent = getattr(shelf, "_parent_series", None)
+                    if parent:
+                        for ep in got:
+                            if not ep.get("poster"):
+                                ep["poster"] = parent.get("poster")
+                            if not ep.get("series_title"):
+                                ep["series_title"] = parent.get("title")
+                            if not ep.get("series_poster"):
+                                ep["series_poster"] = parent.get("poster")
+                            if not ep.get("series_backdrop"):
+                                ep["series_backdrop"] = parent.get("backdrop")
+                            if not ep.get("type"):
+                                ep["type"] = "episode"
+                elif url == "vstream_genres":
+                    groups = scraper.VStreamCatalog().fetch("catalog/categories") or []
+                    got = [
+                        {"type": "vstream_genre", "title": g["name"], "url": f"genre:{g['id']}", "poster": f"tile:{n}"}
+                        for n, g in enumerate(groups) if isinstance(g, dict) and "id" in g and "name" in g
+                    ]
+                elif url.startswith("vstream_catalog:"):
+                    raw = url[len("vstream_catalog:"):]
+                    path, page = raw.split("&page=") if "&page=" in raw else (raw, "1")
+                    group = scraper.VStreamCatalog().fetch("catalog/movies?" + path.split("?", 1)[1] + "&page=" + page) or {}
+                    got = scraper.VStreamCatalog.make_rows(group.get("data"))
+                    if got and int(page) < int(group.get("last_page") or 1):
+                        got.append({"type": "pagination", "direction": "next", "url": f"vstream_catalog:{path}&page={int(page) + 1}"})
+                else:
+                    got = scraper.get_items_list(url) or []
+            except Exception as e:
+                write_log(f"VStreamStyleBrowserScreen load error ({url}): {e}")
+                got = []
+            reactor.callFromThread(self._on_shelf_loaded, shelf, got)
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _on_shelf_loaded(self, shelf, got):
+        if getattr(self, "closed", True):
+            return
+        shelf.busy = False
+        shelf.failed = not got
+        if got:
+            if any(isinstance(it, dict) and it.get("is_match") for it in got):
+                if shelf is self.view.shelf and self.view.kind == "category":
+                    self.session.open(LiveEventsScreen, shelf.title, shelf.url)
+                    return
+            known = {i.get("url") for i in shelf.items}
+            next_url = None
+            for it in got:
+                if not isinstance(it, dict):
+                    continue
+                if it.get("type") == "pagination":
+                    if it.get("direction") == "next":
+                        next_url = it.get("url")
+                    continue
+                u = it.get("url")
+                if u and u not in known:
+                    known.add(u)
+                    shelf.items.append(it)
+            shelf.url = next_url
+            if shelf.limit and len(shelf.items) >= shelf.limit:
+                del shelf.items[shelf.limit:]
+                shelf.url = None
+        if shelf in self.view.shelves:
+            self._draw(changed=shelf)
+
+    # -- rendering ---------------------------------------------------------------
+    @staticmethod
+    def _card_tag(item, rank=0):
+        if rank:
+            return f"N° {rank}"
+        if item.get("type") == "vstream_genre":
+            return str(item.get("title") or "")
+        title = str(item.get("title") or "")
+        if item.get("type") == "episode":
+            if "·" in title:
+                return title.split("·")[0].strip()
+            m = re.search(r"(S\d+\s*E\d+|الحلقة\s*\d+|EP?\s*\d+)", title, re.I)
+            if m:
+                return m.group(1).strip()
+        if any(k in title for k in ("Saison", "الموسم", "Season")):
+            if "·" in title:
+                return title.split("·")[-1].strip()
+            m = re.search(r"((?:Saison|الموسم|Season)\s*\S+)", title, re.I)
+            if m:
+                return m.group(1).strip()
+        return ""
+
+    def _draw(self, changed=None):
+        if getattr(self, "closed", True):
+            return
+        if changed is None:
+            self.row_token += 1
+            for r in range(self.ROWS):
+                for c in range(self.COLS):
+                    self[f"poster_{r}_{c}"].hide()
+                    self._cells[(r, c)] = None
+        for r in range(self.ROWS):
+            shelf, start = self._shelf_at(r)
+            title = ""
+            if shelf and (r == 0 or not self.view.grid):
+                title = shelf.title
+                if not shelf.items:
+                    if shelf.url and not shelf.failed:
+                        title += "  -  loading..."
+                    elif shelf.failed:
+                        title += "  -  unavailable (OK to retry)"
+                    else:
+                        title += "  -  empty"
+            self[f"row_{r}"].setText(title)
+            for c in range(self.COLS):
+                item = shelf.items[start + c] if shelf and (start + c) < len(shelf.items) else None
+                card = self[f"card_{r}_{c}"]
+                tag = self[f"tag_{r}_{c}"]
+                fav = self[f"fav_{r}_{c}"]
+                if not item:
+                    card.hide()
+                    tag.hide()
+                    fav.hide()
+                    self[f"poster_{r}_{c}"].hide()
+                    self._cells[(r, c)] = None
+                    continue
+                card.setText(str(item.get("title") or ""))
+                card.show()
+                t_text = self._card_tag(item, (start + c + 1) if (shelf and shelf.limit) else 0)
+                if t_text:
+                    tag.setText(t_text)
+                    tag.show()
+                else:
+                    tag.hide()
+                if item.get("type") != "vstream_genre" and item.get("url") in self._fav_urls:
+                    fav.show()
+                else:
+                    fav.hide()
+                url_key = item.get("url")
+                if self._cells.get((r, c)) != url_key:
+                    self._cells[(r, c)] = url_key
+                    if item.get("poster"):
+                        self.pic_pool.add(self._poster_worker, (r, c), item["poster"], self.row_token)
+        self._select()
+
+    def current(self):
+        shelf = self.view.shelf
+        return shelf.items[shelf.pos] if shelf.items and 0 <= shelf.pos < len(shelf.items) else None
+
+    def _select(self):
+        if getattr(self, "closed", True):
+            return
+        view = self.view
+        shelf = view.shelf
+        active_row = ((shelf.pos // self.COLS) if view.grid else view.row) - view.top
+        active_col = shelf.pos % self.COLS if shelf.items else -1
+        for r in range(self.ROWS):
+            for c in range(self.COLS):
+                on = (not self.in_menu and bool(shelf.items) and r == active_row and c == active_col)
+                self[f"sel_{r}_{c}"].show() if on else self[f"sel_{r}_{c}"].hide()
+
+        # Sidebar panel width & visible items
+        if getattr(self["panel"], "instance", None):
+            pw = scale_coord(self.SIDE_OPEN if self.in_menu else self.SIDE)
+            self["panel"].instance.resize(eSize(pw, scale_coord(1080)))
+        self._sync_menu_window()
+        active_key = (self.stack[0] if self.stack else view).active_menu_key
+        total_menu = len(self.menu_items)
+        self["menu_up"].setText("▲" if self.menu_top > 0 else "")
+        self["menu_down"].setText("▼" if (self.menu_top + self.MENU_SLOTS) < total_menu else "")
+        for i in range(self.MENU_SLOTS):
+            mi = self.menu_top + i
+            if mi < total_menu:
+                entry = self.menu_items[mi]
+                is_focus = self.in_menu and mi == self.menu_pos
+                is_mark = (not self.in_menu) and entry["key"] == active_key
+                self[f"focus_{i}"].show() if is_focus else self[f"focus_{i}"].hide()
+                self[f"mark_{i}"].show() if is_mark else self[f"mark_{i}"].hide()
+                self[f"menu_{i}"].setText(entry["title"])
+                self[f"menu_{i}"].show() if self.in_menu else self[f"menu_{i}"].hide()
+                pix = self._icon_pixmaps.get(entry.get("icon"))
+                icon_w = self[f"icon_{i}"]
+                if pix and getattr(icon_w, "instance", None):
+                    icon_w.instance.setPixmap(pix)
+                    icon_w.show()
+                else:
+                    icon_w.hide()
+            else:
+                self[f"focus_{i}"].hide()
+                self[f"mark_{i}"].hide()
+                self[f"menu_{i}"].hide()
+                self[f"icon_{i}"].hide()
+
+        # Hero metadata
+        item = self.current()
+        self.hero_token += 1
+        self.hero_timer.stop()
+        if not item:
+            self["hero_title"].setText("")
+            self["hero_meta"].setText("")
+            self["hero_plot"].setText("")
+            self["hero"].hide()
+            return
+        show_prefix = f"{item['series_title']} - " if item.get("series_title") and item.get("type") == "episode" else ""
+        self["hero_title"].setText(f"{show_prefix}{item.get('title', '')}")
+        self["hero_meta"].setText(self._format_meta(item))
+        cached_sheet = self._sheet_cache.get(item.get("url") or "") or {}
+        self["hero_plot"].setText(item.get("plot") or cached_sheet.get("overview") or "")
+        if item.get("type") != "vstream_genre":
+            self.hero_timer.start(380, True)
+        else:
+            self["hero"].hide()
+
+    def _format_meta(self, item):
+        if item.get("type") == "vstream_genre":
+            return "Genre"
+        kind_map = {"series": "Series", "episode": "Episode", "movie": "Movie"}
+        cached_sheet = self._sheet_cache.get(item.get("url") or "") or {}
+        parts = [
+            str(item.get("year") or "") if str(item.get("year") or "") != "N/A" else "",
+            kind_map.get(item.get("type"), "Movie"),
+            str(item.get("quality") or "") if str(item.get("quality") or "") != "N/A" else "",
+            f"★ {item['rating']}" if item.get("rating") and str(item.get("rating")) != "N/A" else "",
+            "In Favorites" if item.get("url") in self._fav_urls else "",
+        ]
+        parts.extend(cached_sheet.get("extra") or [])
+        return "   ".join(p for p in parts if p)
+
+    # -- images ------------------------------------------------------------------
+    def _poster_worker(self, key, url, token):
+        if getattr(self, "closed", True) or self.row_token != token:
+            return
+        try:
+            tw, th = scale_coord(self.W), scale_coord(self.H)
+            h = hashlib.md5(url.encode("utf-8")).hexdigest()[:16]
+            path = os.path.join(POSTER_CACHE_DIR, f"vs_p_{h}_{tw}.jpg")
+            with _get_poster_path_lock(path):
+                if os.path.exists(path) and os.path.getsize(path) > 500:
+                    ensure_file_is_valid_jpeg(path)
+                elif url.startswith("tile:"):
+                    _make_vstream_genre_tile(int(url[5:]), (tw, th), path)
+                else:
+                    fetch_url = re.sub(
+                        r"^https://www\.themoviedb\.org/t/p/[^/]+/",
+                        "https://image.tmdb.org/t/p/w342/",
+                        url,
+                    )
+                    r = _fetch_poster_response(fetch_url, timeout=10)
+                    if r.status_code != 200 or len(r.content) < 800:
+                        return
+                    content = ensure_solid_poster(r.content, target_size=(tw, th))
+                    tmp = f"{path}.{threading.get_ident()}.tmp"
+                    with open(tmp, "wb") as f:
+                        f.write(content)
+                    ensure_file_is_valid_jpeg(tmp)
+                    os.replace(tmp, path)
+            if not getattr(self, "closed", True) and self.row_token == token:
+                reactor.callFromThread(self._show_pic, key, path, token)
+        except Exception as e:
+            write_log(f"VStreamStyleBrowserScreen poster error: {e}")
+
+    def _start_hero(self):
+        item = self.current()
+        if not getattr(self, "closed", True) and item and item.get("type") != "vstream_genre":
+            self.pic_pool.add(self._hero_worker, dict(item), self.hero_token)
+
+    def _hero_worker(self, item, token):
+        if getattr(self, "closed", True) or token != self.hero_token:
+            return
+        try:
+            url_key = item.get("url") or ""
+            if url_key.startswith("vstream://item/") and url_key not in self._sheet_cache:
+                try:
+                    vid = scraper.VStreamCatalog.parse(url_key)[0]
+                    if vid:
+                        sheet = scraper.VStreamCatalog().fetch(f"media/{vid}/sheet")
+                        if isinstance(sheet, dict) and sheet:
+                            note = ((sheet.get("note") or {}).get("tmdb") or {}).get("average")
+                            length = (sheet.get("runtime") or {}).get("human") if sheet.get("type") == "movie" else ""
+                            kinds = ", ".join(str(g.get("name")) for g in (sheet.get("categories") or [])[:3])
+                            self._sheet_cache[url_key] = {
+                                "overview": str(sheet.get("overview") or ""),
+                                "extra": [f"{note} %" if note else "", length or "", kinds],
+                            }
+                            reactor.callFromThread(self._update_hero_text, item, token)
+                except Exception as e:
+                    write_log(f"VStreamStyleBrowserScreen sheet error: {e}")
+
+            if getattr(self, "closed", True) or token != self.hero_token:
+                return
+
+            hw, hh = scale_coord(self.HERO[0]), scale_coord(self.HERO[1])
+            ident = url_key or f"{item.get('title', '')}_{item.get('poster', '')}"
+            item_hash = hashlib.md5(ident.encode("utf-8")).hexdigest()[:16]
+            fade_path = os.path.join(POSTER_CACHE_DIR, f"vs_h_{item_hash}_{hw}x{hh}.jpg")
+
+            with _get_poster_path_lock(fade_path):
+                if os.path.exists(fade_path) and os.path.getsize(fade_path) > 2000:
+                    ensure_file_is_valid_jpeg(fade_path)
+                    reactor.callFromThread(self._show_pic, "hero", fade_path, token)
+                    return
+
+                from io import BytesIO
+                from PIL import Image, ImageOps
+                img_bytes = None
+                src_path = None
+
+                bd_url = item.get("backdrop") or item.get("series_backdrop") or ""
+                if bd_url and bd_url != item.get("poster"):
+                    bd_url = re.sub(
+                        r"^https://www\.themoviedb\.org/t/p/[^/]+/",
+                        "https://image.tmdb.org/t/p/w1280/",
+                        bd_url,
+                    )
+                    try:
+                        r = _fetch_poster_response(bd_url, timeout=10)
+                        if r.status_code == 200 and len(r.content) > 1000:
+                            img_bytes = r.content
+                    except Exception:
+                        pass
+
+                if not img_bytes and token == self.hero_token and not getattr(self, "closed", True):
+                    try:
+                        src_path = backdrop_resolver.resolve_and_prepare_backdrop(item, {}, POSTER_CACHE_DIR)
+                    except Exception:
+                        src_path = None
+
+                if not img_bytes and not src_path and item.get("poster"):
+                    try:
+                        p_url = re.sub(
+                            r"^https://www\.themoviedb\.org/t/p/[^/]+/",
+                            "https://image.tmdb.org/t/p/w780/",
+                            item["poster"],
+                        )
+                        r = _fetch_poster_response(p_url, timeout=10)
+                        if r.status_code == 200 and len(r.content) > 1000:
+                            img_bytes = r.content
+                    except Exception:
+                        pass
+
+                if getattr(self, "closed", True) or token != self.hero_token:
+                    return
+
+                if img_bytes:
+                    im = Image.open(BytesIO(img_bytes)).convert("RGB")
+                elif src_path and os.path.exists(src_path):
+                    im = Image.open(src_path).convert("RGB")
+                else:
+                    return
+
+                fitted = ImageOps.fit(im, (hw, hh), centering=(0.5, 0.2))
+                faded = Image.composite(
+                    fitted, Image.new("RGB", (hw, hh), (14, 14, 18)), _get_hero_fade_mask((hw, hh)))
+                tmp = f"{fade_path}.{threading.get_ident()}.tmp"
+                faded.save(tmp, "JPEG", quality=88)
+                os.replace(tmp, fade_path)
+
+            if not getattr(self, "closed", True) and token == self.hero_token:
+                reactor.callFromThread(self._show_pic, "hero", fade_path, token)
+        except Exception as e:
+            write_log(f"VStreamStyleBrowserScreen hero error: {e}")
+
+    def _update_hero_text(self, item, token):
+        if getattr(self, "closed", True) or token != self.hero_token:
+            return
+        cached_sheet = self._sheet_cache.get(item.get("url") or "") or {}
+        self["hero_plot"].setText(item.get("plot") or cached_sheet.get("overview") or "")
+        self["hero_meta"].setText(self._format_meta(item))
+
+    def _show_pic(self, key, path, token):
+        if getattr(self, "closed", True) or token != (self.hero_token if key == "hero" else self.row_token):
+            return
+        try:
+            ensure_file_is_valid_jpeg(path)
+            self._asked[key] = token
+            size = self.HERO if key == "hero" else (self.W, self.H)
+            self.pics[key].setPara((scale_coord(size[0]), scale_coord(size[1]), 1, 1, 0, 1, "#00101014"))
+            self.pics[key].startDecode(path)
+        except Exception:
+            pass
+
+    # -- navigation --------------------------------------------------------------
+    def toggle_menu(self):
+        if self.in_menu:
+            self.in_menu = False
+            self._select()
+        else:
+            self._open_sidebar()
+
+    def _open_sidebar(self):
+        active_key = (self.stack[0] if self.stack else self.view).active_menu_key
+        idx = next((i for i, it in enumerate(self.menu_items) if it["key"] == active_key), 0)
+        self.menu_pos = idx
+        self.in_menu = True
+        self._select()
+
+    def on_left(self):
+        if self.in_menu:
+            return
+        shelf = self.view.shelf
+        if not shelf.items or shelf.pos == 0 or (self.view.grid and shelf.pos % self.COLS == 0):
+            self._open_sidebar()
+        else:
+            self._move_pos(-1)
+
+    def on_right(self):
+        if self.in_menu:
+            self.in_menu = False
+            self._select()
+        else:
+            self._move_pos(1)
+
+    def on_up(self):
+        if self.in_menu:
+            if self.menu_items:
+                self.menu_pos = (self.menu_pos - 1) % len(self.menu_items)
+                self._select()
+        elif self.view.grid:
+            if self.view.shelf.pos >= self.COLS:
+                self._move_pos(-self.COLS)
+        else:
+            self._move_row(-1)
+
+    def on_down(self):
+        if self.in_menu:
+            if self.menu_items:
+                self.menu_pos = (self.menu_pos + 1) % len(self.menu_items)
+                self._select()
+        elif self.view.grid:
+            shelf = self.view.shelf
+            if shelf.items and (shelf.pos // self.COLS) < ((len(shelf.items) - 1) // self.COLS):
+                self._move_pos(self.COLS)
+            else:
+                self._load_shelf(shelf)
+        else:
+            self._move_row(1)
+
+    def page_up(self):
+        if self.in_menu:
+            return
+        if self.view.grid:
+            self._move_pos(-self.COLS)
+        else:
+            self._move_row(-1)
+
+    def page_down(self):
+        if self.in_menu:
+            return
+        if self.view.grid:
+            self._move_pos(self.COLS)
+        else:
+            self._move_row(1)
+
+    def _move_row(self, step):
+        view = self.view
+        new_row = view.row + step
+        if not 0 <= new_row < len(view.shelves):
+            return
+        view.row = view.top = new_row
+        self._draw()
+        self._ensure_visible_shelves_loaded()
+
+    def _move_pos(self, step):
+        view = self.view
+        shelf = view.shelf
+        if not shelf.items:
+            return self._load_shelf(shelf)
+        old = shelf.pos
+        shelf.pos = max(0, min(len(shelf.items) - 1, old + step))
+        if shelf.pos >= len(shelf.items) - 2 * self.COLS:
+            self._load_shelf(shelf)
+        if shelf.pos == old:
+            return
+        row_changed = (shelf.pos // self.COLS) != (old // self.COLS)
+        if view.grid:
+            view.top = shelf.pos // self.COLS
+        self._draw() if row_changed else self._select()
+
+    # -- actions -----------------------------------------------------------------
+    def on_back(self):
+        if self.in_menu:
+            self.close()
+            return
+        if self.stack:
+            prev = self.stack.pop()
+            self.show_view(prev)
+            return
+        self._open_sidebar()
+
+    def on_ok(self):
+        if self.in_menu:
+            if 0 <= self.menu_pos < len(self.menu_items):
+                self._open_menu_entry(self.menu_items[self.menu_pos])
+            return
+        item = self.current()
+        if not item:
+            shelf = self.view.shelf
+            shelf.failed = False
+            self._load_shelf(shelf)
+            self._draw()
+            return
+        if item.get("type") == "vstream_genre":
+            self.stack.append(self.view)
+            ask = self.TOP_QUERY + "&categoriesIds=" + item["url"].split(":")[1]
+            self.show_view(_VStreamView("genre", [
+                _VStreamShelf("Films : " + item["title"], url="vstream_catalog:" + (ask % "movie")),
+                _VStreamShelf("Séries : " + item["title"], url="vstream_catalog:" + (ask % "tv")),
+            ], grid=False, active_menu_key="genres"))
+            return
+        if self.favorites_only and item.get("provider"):
+            try:
+                scraper.set_provider(item["provider"])
+            except Exception:
+                pass
+        if item.get("type") == "series" or item.get("is_series"):
+            self.stack.append(self.view)
+            ep_shelf = _VStreamShelf(str(item.get("title") or "Episodes"), url="series_ep:" + item["url"], kind="episodes")
+            ep_shelf._parent_series = item
+            self.show_view(_VStreamView("episodes", [ep_shelf], grid=True, active_menu_key=self.view.active_menu_key))
+            return
+        self.session.open(ItemDetailScreen, item)
+
+    def toggle_fav(self):
+        if self.in_menu:
+            return
+        item = self.current()
+        if not item or item.get("type") == "vstream_genre":
+            return
+        prov = item.get("provider") or self.provider_id
+        now = toggle_favorite(dict(item), provider=prov)
+        if now:
+            self._fav_urls.add(item["url"])
+        else:
+            self._fav_urls.discard(item["url"])
+        if self.view.kind == "favorites":
+            favs = get_favorites() if self.favorites_only else get_favorites(self.provider_id)
+            shelf = self.view.shelf
+            shelf.items = favs
+            shelf.pos = min(shelf.pos, max(0, len(favs) - 1))
+            self.view.top = shelf.pos // self.COLS if shelf.items else 0
+            self._draw()
+        else:
+            self._select()
+        self["hero_info"].setText("Added to Favorites" if now else "Removed from Favorites")
+
+    def open_search(self):
+        if self.favorites_only:
+            return
+        try:
+            from .keyboard import MyStreamerKeyboard
+        except Exception:
+            from Screens.VirtualKeyBoard import VirtualKeyBoard as MyStreamerKeyboard
+        self.session.openWithCallback(
+            self._on_search_submitted,
+            MyStreamerKeyboard,
+            title=f"Search in {self.provider_title}",
+            text="",
+        )
+
+    def _on_search_submitted(self, query=None):
+        query_str = str(query or "").strip()
+        if not query_str:
+            return
+        try:
+            from .keyboard import add_search_history
+            add_search_history(query_str)
+        except Exception:
+            pass
+        search_url = scraper.get_search_url(query_str) or f"search://{self.provider_id}/{urllib.parse.quote(query_str)}"
+        self.stack = []
+        self.in_menu = False
+        self.show_view(_VStreamView("search", [_VStreamShelf(f"Results: {query_str}", url=search_url)], grid=True, active_menu_key="search"))
+
+
+class FavoritesBackdropRowScreen(VStreamStyleBrowserScreen):
+    def __init__(self, session):
+        VStreamStyleBrowserScreen.__init__(self, session, "⭐ Favorites", favorites_only=True)
 
 
 # ==============================================================================
@@ -2985,8 +4806,7 @@ class ItemListScreen(Screen):
                 self["status"].setText("Loading next page...")
                 self.load_items()
             elif isinstance(item, dict) and (item.get("type") == "series" or item.get("is_series")):
-                self.session.open(
-                    EpisodeGridScreen if config.plugins.mystreamer.view_style.value == "grid" else EpisodeListScreen, item)
+                self.session.open(_get_episode_screen_class(), item)
             else:
                 self.session.open(ItemDetailScreen, item)
 
@@ -3160,8 +4980,7 @@ class EpisodeListScreen(Screen):
         if sel:
             ep = sel[0][1]
             if isinstance(ep, dict) and (ep.get("type") == "series" or ep.get("is_series")):
-                self.session.open(
-                    EpisodeGridScreen if config.plugins.mystreamer.view_style.value == "grid" else EpisodeListScreen, ep)
+                self.session.open(_get_episode_screen_class(), ep)
                 return
             if not ep.get("series_title"):
                 ep["series_title"] = self.series_item.get("title")
@@ -3213,10 +5032,7 @@ class FavoritesGridScreen(BaseGridScreen):
             except Exception:
                 pass
         if item.get("type") == "series" or item.get("is_series"):
-            self.session.open(
-                EpisodeGridScreen if config.plugins.mystreamer.view_style.value == "grid" else EpisodeListScreen,
-                item
-            )
+            self.session.open(_get_episode_screen_class(), item)
         else:
             self.session.open(ItemDetailScreen, item)
 
@@ -3259,10 +5075,7 @@ class FavoritesListScreen(ItemListScreen):
             except Exception:
                 pass
         if item.get("type") == "series" or item.get("is_series"):
-            self.session.open(
-                EpisodeGridScreen if config.plugins.mystreamer.view_style.value == "grid" else EpisodeListScreen,
-                item
-            )
+            self.session.open(_get_episode_screen_class(), item)
         else:
             self.session.open(ItemDetailScreen, item)
 
@@ -4785,22 +6598,17 @@ class SimplePlayerScreen(Screen):
         available_players = _get_available_players()
         preferred_player = int(config.plugins.mystreamer.player.value)
         if preferred_player not in available_players:
-            fallback_p = 5002 if 5002 in available_players else 4097
             write_log(
-                f"SimplePlayerScreen preferred player {preferred_player} unavailable; falling back to {fallback_p}")
-            preferred_player = fallback_p
-        other_players = [p for p in (5002, 5001) if p in available_players]
+                f"SimplePlayerScreen preferred player {preferred_player} unavailable; falling back to 4097")
+            preferred_player = 4097
 
-        # For HLS (.m3u8), exteplayer3 (5002) is vastly superior and handles AES-128/HLS segments flawlessly
-        if is_hls and 5002 in available_players:
-            all_players = [
-                5002] + [p for p in ([preferred_player] + other_players) if p != 5002]
+        # Respect user's player choice strictly:
+        # - 4097 stays strictly on 4097 (never auto-switches to ServiceApp 5001/5002).
+        # - 5001/5002 tries the selected ServiceApp player first, then safe 4097 fallback.
+        if preferred_player == 4097:
+            all_players = [4097]
         else:
-            all_players = [preferred_player] + \
-                [p for p in other_players if p != preferred_player]
-
-        if 4097 not in all_players:
-            all_players.append(4097)
+            all_players = [preferred_player, 4097]
 
         # Check if we have a known working candidate cached for this host
         try:
@@ -4813,7 +6621,7 @@ class SimplePlayerScreen(Screen):
         candidates = []
         if cached:
             c_player = cached.get("player")
-            if c_player in available_players:
+            if c_player in all_players:
                 c_clean = cached.get("use_clean", False)
                 c_url = clean_url if c_clean else stream_url
                 candidates.append((c_player, c_url))
@@ -4821,7 +6629,7 @@ class SimplePlayerScreen(Screen):
                     f"SimplePlayerScreen prioritizing cached working candidate for host '{domain}' (root '{root_domain}'): player={c_player}, mode={'clean' if c_clean else 'headers'}")
             else:
                 write_log(
-                    f"SimplePlayerScreen ignoring unavailable cached player {c_player} for host '{domain}'")
+                    f"SimplePlayerScreen ignoring cached player {c_player} for host '{domain}' (allowed={all_players})")
 
         # Try optimal URL across all players first, then clean URL as fallback
         for p in all_players:
@@ -4830,11 +6638,11 @@ class SimplePlayerScreen(Screen):
             for p in all_players:
                 candidates.append((p, clean_url))
 
-        # Deduplicate while preserving priority order and enforce available_players
+        # Deduplicate while preserving priority order and enforce all_players
         seen = set()
         self.play_candidates = []
         for c in candidates:
-            if c[0] in available_players and c not in seen:
+            if c[0] in all_players and c not in seen:
                 seen.add(c)
                 self.play_candidates.append(c)
         if not self.play_candidates:
@@ -4928,14 +6736,20 @@ class SimplePlayerScreen(Screen):
         self.sref = eServiceReference(player_type, 0, current_url)
         self.sref.setName(self["title"].getText())
         self.service_active = False
-        self.session.nav.playService(self.sref)
+        if player_type in (5001, 5002):
+            _mark_serviceapp_in_flight(player_type)
+        try:
+            self.session.nav.playService(self.sref)
+        finally:
+            if player_type in (5001, 5002):
+                _clear_serviceapp_in_flight()
         self.startup_timer.start(12000, True)
 
     def service_started(self):
+        if self.is_stopping or self.candidate_index >= len(self.play_candidates):
+            return
         write_log(
             f"SimplePlayerScreen evStart received (candidate {self.candidate_index + 1})")
-        if self.is_stopping:
-            return
         self.service_active = True
         self.progress_timer.start(1000, False)
         self["status"].setText("Connected; waiting for stream data...")
@@ -5042,6 +6856,7 @@ class SimplePlayerScreen(Screen):
             write_log(
                 "SimplePlayerScreen all candidates exhausted. Playback failed.")
             self["status"].setText("Playback failed.")
+            self.session.nav.stopService()
             return
         self.session.nav.stopService()
         self.play_current_service()
@@ -5542,6 +7357,37 @@ class SimplePlayerScreen(Screen):
                         self.sub_overlay.hide()
         except Exception:
             pass
+
+    def select_audio_language(self, lang):
+        """Select an audio track matching lang code (used by VSTREAMPlayer)."""
+        if not lang:
+            return False
+        aliases = {
+            "fr": ("fr", "fra", "fre", "french", "vf"),
+            "en": ("en", "eng", "english", "vo"),
+        }
+        code = str(lang).strip().lower()[:2]
+        wanted = aliases.get(code, (code,))
+        try:
+            service = self.session.nav.getCurrentService()
+            audio = service and service.audioTracks()
+            if not audio:
+                return False
+            count = audio.getNumberOfTracks()
+            for idx in range(count):
+                info = audio.getTrackInfo(idx)
+                if not info:
+                    continue
+                t_lang = str(info.getLanguage() or "").strip().lower()
+                t_desc = str(info.getDescription() or "").strip().lower()
+                haystack = f"{t_lang} {t_desc}"
+                if any(tok == t_lang or tok in haystack.split() or tok in t_desc for tok in wanted):
+                    audio.selectTrack(idx)
+                    write_log(f"SimplePlayerScreen selected audio track {idx} ({haystack.strip()}) for '{lang}'")
+                    return True
+        except Exception as e:
+            write_log(f"SimplePlayerScreen select_audio_language error: {e}")
+        return False
 
     def open_subtitle_menu(self):
         from Screens.ChoiceBox import ChoiceBox

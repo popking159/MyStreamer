@@ -1,8 +1,14 @@
 import re
+from .providers.vstream import VStreamCatalog
 from .providers import akwam, qfilm, egybests, esheeq, aflam, moviegate, fivetv, cimalina, movizland, egydead, tukcima, myseed, txcima, lodynet, zaflam, mywecima, mycima, okanime, aflamfree, ahwaktv, animezid, getkoora, kooraweb, koorahd, shaahid4u, krmzy, shahiidanime, shooflive, cimawbs, brstej, astvd, syrialive, tvsiir, cimalight, fushaar, rotana, oldakwam, roya, egynow, larooza, hwnaturkya, topcinema, aloytv, cimacub, moviztime, kirmalk
 #  from .providers.base import ItemList
 
 _PROVIDERS = {
+    "vstream": {
+        "title": "vStream",
+        "logo": "vstream_as3190.png",
+        "scraper": VStreamCatalog(),
+    },
     "akwam": {
         "title": "Akwam (أكوام)",
         "logo": "akwam_provider.png",
@@ -373,8 +379,9 @@ PROVIDER_SEARCH_PATTERNS = {
     "aloytv": "https://aloytv.cam/?s={q}",
     "cimacub": "https://w.cimacub.com/?s={q}",
     "larooza": "https://laroza-tv.click/search.php?keywords={q}",
-    "moviztime": "https://moviztime.life/?s={q}",
+    "moviztime": "https://moviztime.world/?s={q}",
     "kirmalk": "https://kirmalk.com/search.php?keywords={q}",
+    "vstream": "search://vstream/{q}",
 }
 
 

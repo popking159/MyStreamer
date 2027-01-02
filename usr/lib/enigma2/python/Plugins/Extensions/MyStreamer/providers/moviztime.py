@@ -1,3 +1,4 @@
+import base64
 import json
 import re
 import urllib.parse
@@ -10,7 +11,7 @@ from .urlparser import LiteUrlParser
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-BASE_URL = "https://moviztime.biz"
+BASE_URL = "https://moviztime.world"
 
 session = requests.Session()
 session.verify = False
@@ -293,6 +294,34 @@ def get_items_list(category_url):
     return items
 
 
+def _decode_embed_url(raw_val, page_origin=None):
+    """Decode moviztime.world data-embed (raw or Base64 URL / <iframe src="...">)."""
+    if not raw_val:
+        return ""
+    s = str(raw_val).strip()
+    if not s:
+        return ""
+    candidates = [s]
+    if not s.startswith(("http://", "https://", "//", "<")):
+        try:
+            padded = s + ("=" * (-len(s) % 4))
+            decoded = base64.b64decode(padded).decode("utf-8", "ignore").strip()
+            if decoded:
+                candidates.insert(0, decoded)
+        except Exception:
+            pass
+    for cand in candidates:
+        m_src = re.search(r'src=["\']([^"\']+)["\']', cand, re.I)
+        if m_src:
+            return _normalize_url(m_src.group(1), page_origin)
+        if cand.startswith(("http://", "https://", "//")):
+            return _normalize_url(cand, page_origin)
+        m_url = re.search(r"(https?://[^\s\"'<>]+)", cand, re.I)
+        if m_url:
+            return _normalize_url(m_url.group(1), page_origin)
+    return ""
+
+
 def _parse_series_blocks(soup, page_origin):
     """Extract ordered episodes and their server links from .servers-block sections."""
     episodes_map = {}
@@ -303,11 +332,20 @@ def _parse_series_blocks(soup, page_origin):
         srv_name = clean_title(srv_title_el.get_text(" ", strip=True)) if srv_title_el else "السيرفر"
         for btn in block.select(".ep-item"):
             ep_title = clean_title(btn.get_text(" ", strip=True))
-            onclick = btn.get("onclick") or ""
-            m_url = re.search(r"location\.href\s*=\s*['\"]([^'\"]+)['\"]", onclick)
-            if not ep_title or not m_url:
+            if not ep_title:
                 continue
-            embed_url = _normalize_url(m_url.group(1), page_origin)
+            embed_url = _decode_embed_url(btn.get("data-embed"), page_origin)
+            if not embed_url:
+                onclick = btn.get("onclick") or ""
+                m_url = re.search(r"location\.href\s*=\s*['\"]([^'\"]+)['\"]", onclick)
+                if m_url:
+                    embed_url = _normalize_url(m_url.group(1), page_origin)
+            if not embed_url:
+                raw_fallback = btn.get("data-url") or btn.get("data-src") or btn.get("href") or ""
+                if raw_fallback:
+                    embed_url = _normalize_url(raw_fallback, page_origin)
+            if not embed_url:
+                continue
             if ep_title not in episodes_map:
                 episodes_map[ep_title] = []
                 episode_order.append(ep_title)
@@ -482,10 +520,11 @@ def get_movie_details(movie_url):
             for tab in soup.select("#servers_tabs .tabs_content .single_tab"):
                 t_id = tab.get("data-tab-id", "")
                 srv_name = btn_names.get(t_id) or "السيرفر"
-                ifr = tab.find("iframe")
-                if not ifr:
-                    continue
-                ifr_src = _normalize_url(ifr.get("data-src") or ifr.get("src") or "", page_origin)
+                ifr_src = _decode_embed_url(tab.get("data-embed"), page_origin)
+                if not ifr_src:
+                    ifr = tab.find("iframe")
+                    if ifr:
+                        ifr_src = _normalize_url(ifr.get("data-src") or ifr.get("src") or "", page_origin)
                 if not ifr_src or ifr_src in seen_urls:
                     continue
                 seen_urls.add(ifr_src)
@@ -501,7 +540,24 @@ def get_movie_details(movie_url):
                     "size": "",
                 })
 
-            # Fallback: any standalone iframe with vidhls/embed
+            # Fallback: any standalone [data-embed] or iframe with vidhls/embed
+            if not options:
+                for el in soup.select("[data-embed]"):
+                    ifr_src = _decode_embed_url(el.get("data-embed"), page_origin)
+                    if not ifr_src or ifr_src in seen_urls or any(k in ifr_src for k in ("facebook", "twitter", "ads")):
+                        continue
+                    seen_urls.add(ifr_src)
+                    host_name = _extract_host_name(ifr_src)
+                    options.append({
+                        "title": f"[مشاهدة] - {host_name}",
+                        "action": "watch",
+                        "watch_url": ifr_src,
+                        "server": host_name,
+                        "host": host_name,
+                        "server_name": host_name,
+                        "quality": details["quality"] or "HD",
+                        "size": "",
+                    })
             if not options:
                 for ifr in soup.find_all("iframe"):
                     ifr_src = _normalize_url(ifr.get("data-src") or ifr.get("src") or "", page_origin)

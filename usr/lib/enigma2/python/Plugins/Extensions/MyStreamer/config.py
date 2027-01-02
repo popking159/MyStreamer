@@ -29,7 +29,8 @@ config.plugins.mystreamer.player_resolution = config.plugins.mystreamer.resoluti
 # NEW: View Style Selection
 config.plugins.mystreamer.view_style = ConfigSelection(default="grid", choices=[
     ("list", "Simple List"),
-    ("grid", "Grid Layout (Cards)")
+    ("grid", "Grid Layout (Cards)"),
+    ("backdrop_row", "Single Row + Backdrop (VSTREAM)")
 ])
 
 # Grid Highlight Effect & Animation Selection

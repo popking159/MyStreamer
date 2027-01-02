@@ -9,7 +9,7 @@ from .urlparser import LiteUrlParser
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-BASE_URL = "https://maz.kirmalk.com"
+BASE_URL = "https://maz.kirmalk.com/kr21"
 
 session = requests.Session()
 session.verify = False
